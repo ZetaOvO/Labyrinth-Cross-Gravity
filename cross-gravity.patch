@@ -1577,10 +1577,12 @@ index 472b7cf28162255bcd81a05efaa5c0a877d75d26..85f16fd060c5e498b9908e2e7798e248
  };
 diff --git a/13-labyrinth/labyrinth.css b/13-labyrinth/labyrinth.css
 new file mode 100644
-index 0000000000000000000000000000000000000000..66321803782933cabbdeb065a93b0a232d7c5dd1
+index 0000000000000000000000000000000000000000..2b15dda1d85ddaa976d0fb9e3c107f38374e9cb6
 --- /dev/null
 +++ b/13-labyrinth/labyrinth.css
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,19 @@
++.cv-hud-hidden { opacity: 0; }
++.cv-hud-hidden * { pointer-events: none !important; }
 +.cv-project-title { text-wrap: balance; overflow-wrap: anywhere; }
 +.cv-loader-word.cv-project-title { max-width: 16ch; font-size: clamp(28px, 9vw, 116px); text-align: center; }
 +.cv-title:has(.cv-project-title) { max-width: min(720px, calc(100vw - 40px)); }

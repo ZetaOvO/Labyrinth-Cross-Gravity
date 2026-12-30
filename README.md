@@ -16,16 +16,20 @@ npm run dev
 
 Open `/13-labyrinth/`. Choose Twin Rings or Twin Helix in Controls. Double-tap Space to cross between the mazes. Hold Shift for a Jet jump, or hold Shift and double-tap Space for a Jet crossing. Press F to toggle the HUD.
 
-## Demos
+## Jet crossing · Auto Style
 
-Twin Helix in Tron style
+First-person gameplay in Twin Rings. Hold Shift and double-tap Space to jet from the outer ring to the inner ring. Auto Style switches from Natural to Tron at the gravity midpoint as the camera rolls over, then the player lands on the opposite maze.
 
-![Twin Helix](demo/helix.png)
+![First-person Jet crossing with the Natural-to-Tron switch](demo/jet-crossing.gif)
 
-Twin Rings in Tron style
+| Approaching the midpoint | After gravity reverses |
+| --- | --- |
+| ![Natural during the Jet crossing](demo/jet-natural.jpg) | ![Tron during the Jet crossing](demo/jet-tron.jpg) |
 
-![Twin Rings](demo/twin.png)
+### Twin Helix
+
+![Twin Helix in Tron style](demo/helix.png)
 
 ## License and credits
 
-The base source is copyright © 2026 Adam Chernick and is provided under the [MIT License](LICENSE). Keep the original license and copyright notice when distributing the patch or resulting source. The upstream [credits](https://github.com/acher249/codevember-2026/blob/3607d4d82bc9835a6d5fd9616033255b2b324c56/CREDITS.md) identify separately credited assets and techniques. This repository distributes the source delta and two screenshots. The patch carries no original model files, embedded Meshy leaf geometry, audio, or compiled site. Any separate distribution of upstream assets requires its own license review.
+The base source is copyright © 2026 Adam Chernick and is provided under the [MIT License](LICENSE). Keep the original license and copyright notice when distributing the patch or resulting source. The upstream [credits](https://github.com/acher249/codevember-2026/blob/3607d4d82bc9835a6d5fd9616033255b2b324c56/CREDITS.md) identify separately credited assets and techniques. This repository distributes the source delta, gameplay screenshots, and a silent GIF. The patch carries no original model files, embedded Meshy leaf geometry, audio, or compiled site. Any separate distribution of upstream assets requires its own license review.
