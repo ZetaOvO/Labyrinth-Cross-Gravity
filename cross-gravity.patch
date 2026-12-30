@@ -1,0 +1,3277 @@
+diff --git a/13-labyrinth/bunnies.tsx b/13-labyrinth/bunnies.tsx
+index 199ff10808f32b6c7a8253c25d04e1b1196af288..c7aeb72382368e3795375cfc153b092fc41f2210 100644
+--- a/13-labyrinth/bunnies.tsx
++++ b/13-labyrinth/bunnies.tsx
+@@ -11,6 +11,7 @@ import type { QualityTier } from "../shared/engine/types";
+ import { walking } from "../shared/engine/walk";
+ import { game } from "./game";
+ import { liveHeights, SIZE } from "./hedge";
++import { inTwinColumn, TWIN_COLUMNS } from "./twin";
+ import { aim, inSight, sight } from "./view";
+ import { type Air, CELL, fading, made, throughMist } from "./hedge-look";
+ 
+@@ -57,7 +58,7 @@ export async function loadBunny() {
+ 
+ type Bunny = { i: number; j: number; x: number; z: number; fromX: number; fromZ: number; di: number; dj: number; hop: number; t: number; rest: number; yaw: number; facing: number };
+ 
+-export function Bunnies({ air, tier }: { air: Air; tier: QualityTier }) {
++export function Bunnies({ air, tier, twin = false }: { air: Air; tier: QualityTier; twin?: boolean }) {
+   const camera = useThree((state) => state.camera);
+   const count = tier === "high" ? 110 : tier === "medium" ? 75 : 30;
+   const detail = tier === "high" ? 1 : tier === "medium" ? 0.6 : 0.4;
+@@ -121,6 +122,7 @@ export function Bunnies({ air, tier }: { air: Air; tier: QualityTier }) {
+     const angle = Math.random() * Math.PI * 2;
+     const distance = NEAR + Math.random() * (FAR - NEAR);
+     b.i = Math.floor((camera.position.x + Math.cos(angle) * distance) / CELL);
++    if (twin && !inTwinColumn(b.i)) b.i = Math.floor(Math.random() * 2 * TWIN_COLUMNS) - TWIN_COLUMNS;
+     b.j = Math.floor((camera.position.z + Math.sin(angle) * distance) / CELL);
+     b.x = b.fromX = (b.i + 0.5) * CELL;
+     b.z = b.fromZ = (b.j + 0.5) * CELL;
+@@ -175,7 +177,7 @@ export function Bunnies({ air, tier }: { air: Air; tier: QualityTier }) {
+           [-1, 0],
+           [0, 1],
+           [0, -1]
+-        ].filter(([di, dj]) => !blocked(b.i, b.j, di, dj));
++        ].filter(([di, dj]) => (!twin || inTwinColumn(b.i + di)) && !blocked(b.i, b.j, di, dj));
+         const onward = ways.filter(([di, dj]) => di !== -b.di || dj !== -b.dj);
+         const pool = onward.length && Math.random() < 0.9 ? onward : ways;
+         // Running from you: whichever way leads furthest off.
+diff --git a/13-labyrinth/coins.tsx b/13-labyrinth/coins.tsx
+index 0341fc32bbd5a167a3ff5fb741dc0115cc65b4d3..20c0068c4c9ed476785947f1b2fa2bb797eed971 100644
+--- a/13-labyrinth/coins.tsx
++++ b/13-labyrinth/coins.tsx
+@@ -8,12 +8,13 @@ import { useDispose } from "../shared/engine/dispose";
+ import { worldShifted } from "../shared/engine/extents";
+ import { useQuality } from "../shared/engine/quality";
+ import { sound } from "../shared/engine/sound";
+-import { followPrompt } from "../shared/ui/Follow";
+-import { shareResult } from "../shared/ui/Share";
+ import { walking } from "../shared/engine/walk";
++import type { WalkBand } from "../shared/engine/walk-band";
+ import { game } from "./game";
+-import { hedgesUp, liveHeights, SIZE } from "./hedge";
+-import { CELL, HEIGHT, made, sharedAir, tallness, throughMist } from "./hedge-look";
++import { hedgesUp, innerHeights, liveHeights, SINK } from "./hedge";
++import { HEIGHT, made, sharedAir, tallness, throughMist } from "./hedge-look";
++import { CELL, MAZE_SIZE as SIZE } from "./hedge-maze";
++import { inTwinColumn, TWIN, twinBorder } from "./twin";
+ 
+ /* eslint-disable @typescript-eslint/no-explicit-any -- TSL's node types do not model every operator. */
+ 
+@@ -29,7 +30,7 @@ const CAPACITY = 4000;
+ // Up a major scale with each coin taken in quick succession, and back to the bottom after a pause.
+ const SCALE = [1, 1.122, 1.26, 1.335, 1.498, 1.682, 1.888, 2];
+ 
+-const slotOf = (cell: number) => ((cell % SIZE) + SIZE) % SIZE;
++const slotOf = (cell: number, count = SIZE) => ((cell % count) + count) % count;
+ // Where each of a cell's coins sits, as a fraction of a cell from its corner, and which wall decides it: one in the
+ // middle; three each on the way east and south, through the gap to the next cell's middle, there only while the gap is
+ // open; and four each along the tops of the east and south walls, there only while the wall stands.
+@@ -38,15 +39,14 @@ const SPOTS: Spot[] = [{ x: 0.5, z: 0.5, side: -1, on: false }];
+ for (const step of [0.75, 1, 1.25]) SPOTS.push({ x: step, z: 0.5, side: 0, on: false }, { x: 0.5, z: step, side: 1, on: false });
+ for (const step of [0.125, 0.375, 0.625, 0.875]) SPOTS.push({ x: 1, z: step, side: 0, on: true }, { x: step, z: 1, side: 1, on: true });
+ 
+-// Coins picked up since the page opened (the total is kept across visits; this is not).
+-const found = { count: 0 };
+-
+ // Mounted for the whole visit and shown only while playing, so that its shader is compiled with the rest during load
+ // rather than when a game starts.
+-export default function Coins({ playing }: { playing: boolean }) {
++export default function Coins({ playing, band, stretch = 1, inner = false }: { playing: boolean; band?: WalkBand; stretch?: number; inner?: boolean }) {
+   const camera = useThree((state) => state.camera);
+   const { tier } = useQuality();
+   const reach = tier === "high" ? 24 : tier === "medium" ? 19 : 14;
++  // The closed rings return to the same coins. Twist repeats its maze while continuing down the axis.
++  const loop = band === TWIN ? Math.round(TWIN.period / (stretch * CELL)) : 0;
+ 
+   const { mesh, material } = useMemo(() => {
+     const geometry = new THREE.CylinderGeometry(RADIUS, RADIUS, 0.014, 20, 1).rotateX(Math.PI / 2);
+@@ -81,13 +81,13 @@ export default function Coins({ playing }: { playing: boolean }) {
+   useEffect(() => {
+     const listener = (shift: THREE.Vector3) => {
+       scratch.offset.i -= Math.round(shift.x / CELL);
+-      scratch.offset.j -= Math.round(shift.z / CELL);
++      scratch.offset.j -= Math.round(shift.z / (CELL * stretch));
+     };
+     worldShifted.add(listener);
+     return () => {
+       worldShifted.delete(listener);
+     };
+-  }, [scratch]);
++  }, [scratch, stretch]);
+ 
+   // Each game starts with every coin in its place, as a fresh mount did.
+   useEffect(() => {
+@@ -99,7 +99,7 @@ export default function Coins({ playing }: { playing: boolean }) {
+ 
+   useFrame(({ clock }) => {
+     mesh.visible = playing;
+-    const heights = liveHeights.current;
++    const heights = (inner ? innerHeights : liveHeights).current;
+     // Laid once the hedges have all risen, and only in a game.
+     if (!playing || !heights || hedgesUp.at === Infinity) {
+       mesh.count = 0;
+@@ -107,7 +107,9 @@ export default function Coins({ playing }: { playing: boolean }) {
+     }
+     const { matrix, quaternion, euler, position, scale, offset } = scratch;
+     const t = clock.elapsedTime;
+-    const { x: cx, y: cy, z: cz } = camera.position;
++    const cx = camera.position.x;
++    const cz = camera.position.z / stretch;
++    const cy = inner && band ? band.gap - camera.position.y : camera.position.y;
+     // The body: from the feet, an eye's height below the camera on foot, to just over its head. Flying, the reach goes
+     // further down, so that skimming low over the hedges takes the coins on top of them.
+     const feet = cy - (walking.on ? 1.75 : 1.8);
+@@ -119,11 +121,17 @@ export default function Coins({ playing }: { playing: boolean }) {
+     let got = 0;
+     for (let j = cj - span; j <= cj + span; j++) {
+       for (let i = ci - span; i <= ci + span; i++) {
++        const border = band && twinBorder(i);
++        if (band && !border && !inTwinColumn(i)) continue;
+         const cell = slotOf(j) * SIZE + slotOf(i);
++        const column = i + offset.i;
++        const row = loop ? slotOf(j, loop) : j + offset.j;
+         for (let k = 0; k < SPOTS.length; k++) {
+           const spot = SPOTS[k];
++          if (border && (spot.side !== 0 || !spot.on)) continue;
+           const x = (i + spot.x) * CELL;
+           const z = (j + spot.z) * CELL;
++          if (band && Math.abs(x) > band.halfWidth + 0.001) continue;
+           const far = Math.hypot(x - cx, z - cz);
+           if (far > reach) continue;
+           let y = 0.34;
+@@ -131,10 +139,12 @@ export default function Coins({ playing }: { playing: boolean }) {
+             const h = heights[cell * 2 + spot.side];
+             if (spot.on) {
+               if (h < 0.9) continue;
+-              y = HEIGHT * tallness(x, z) * h + 0.3;
++              const wallZ = (j + (spot.side === 0 ? 0.5 : 1)) * CELL;
++              const wallX = (i + (spot.side === 0 ? 1 : 0.5)) * CELL;
++              y = HEIGHT * tallness(wallX, wallZ) - (1 - h) * SINK + 0.3;
+             } else if (h > 0.05) continue;
+           }
+-          const key = ((i + offset.i + 30000) * 65536 + (j + offset.j + 30000)) * 16 + k;
++          const key = ((column + 30000) * 65536 + (row + 30000)) * 16 + k;
+           const when = taken.get(key);
+           if (when !== undefined) {
+             if (t - when < BACK_AFTER) continue;
+@@ -175,9 +185,6 @@ export default function Coins({ playing }: { playing: boolean }) {
+     if (passed === 5) sound.play("ping", { gain: 1.4 });
+     if (passed === 10) sound.play("chime", { gain: 1.5 });
+     if (passed === 100) sound.play("fanfare", { gain: 1.6 });
+-    shareResult.set(`I've found ${game.coins} coins in Labyrinth`);
+-    // Ten coins picked up here is someone properly playing: the follow card's moment.
+-    if (++found.count === 10) followPrompt.earn();
+   };
+ 
+   return <primitive object={mesh} />;
+diff --git a/13-labyrinth/dressing.tsx b/13-labyrinth/dressing.tsx
+index e640878f77e08a36b45556f3d1ae751e5c17edd6..bf71ccc936e048e1e7138ee13fd6a3511d5493ad 100644
+--- a/13-labyrinth/dressing.tsx
++++ b/13-labyrinth/dressing.tsx
+@@ -16,8 +16,7 @@ const MID = 13;
+ const VINE = 9;
+ // Boulders are big enough to be missed further off.
+ const FAR = 20;
+-// How far a hedge's dressing reaches from its middle, with room for the bent worlds, which within FAR carry a hedge no
+-// more than a metre or two from where it stands.
++// How far a hedge's dressing reaches from its middle, including the tips of the foliage.
+ const ROOM = 4;
+ // Loose leaves to the square metre, by tier.
+ const LEAVES = { high: 480, medium: 260, low: 0 };
+@@ -73,8 +72,8 @@ function dressed(geometry: THREE.BufferGeometry, material: THREE.Material, on: S
+ }
+ 
+ // Everything that dresses the hedges near the camera. The hedges hand over each wall and post as they place it, with its
+-// distance from the camera, and `finish` once a frame.
+-export function useDressing(air: Air, tier: QualityTier) {
++// distance from the camera and its drawn centre when it bends out of its chart, and `finish` once a frame.
++export function useDressing(air: Air, tier: QualityTier, deckY = 0, stretch = 1) {
+   // Made once, not again with each tier, so that a change of tier builds no new shaders.
+   const materials = useMemo(
+     () => ({ leaves: cardMaterial(air, { fly: 6, walk: CLOSE }), growth: cardMaterial(air, { fly: MID, walk: MID }), stone: stoneMaterial(air, MID), boulder: stoneMaterial(air, FAR), vine: cardMaterial(air, { fly: VINE, walk: VINE }), meshyLeaf: meshyLeafMaterial(air, VINE), farVine: cardMaterial(air, { fly: FAR, walk: FAR, from: VINE }), tech: techMaterial({ fly: MID, walk: MID }), farTech: techMaterial({ fly: FAR, walk: FAR, from: MID }) }),
+@@ -132,7 +131,9 @@ export function useDressing(air: Air, tier: QualityTier) {
+   const eye = useMemo(sight, []);
+ 
+   return useMemo(() => {
+-    const inView = (x: number, z: number) => inSight(eye, x, 1.2, z, ROOM);
++    const inView = (x: number, z: number, drawn?: THREE.Vector3) => drawn
++      ? inSight(eye, drawn.x, drawn.y, drawn.z, ROOM)
++      : inSight(eye, x, deckY === 0 ? 1.2 : deckY - 1.2, z * stretch, ROOM);
+     return {
+       meshes: parts?.meshes ?? [],
+       start(camera: THREE.PerspectiveCamera) {
+@@ -140,16 +141,16 @@ export function useDressing(air: Air, tier: QualityTier) {
+         aim(eye, camera);
+         parts.close.walls.count = parts.close.posts.count = parts.vine.walls.count = parts.vine.posts.count = parts.mid.walls.count = parts.mid.posts.count = parts.far.walls.count = parts.far.posts.count = 0;
+       },
+-      wall(x: number, z: number, turned: boolean, sink: number, distance: number) {
+-        if (!parts || distance > FAR || !inView(x, z)) return;
++      wall(x: number, z: number, turned: boolean, sink: number, distance: number, drawn?: THREE.Vector3) {
++        if (!parts || distance > FAR || !inView(x, z, drawn)) return;
+         put(parts.far.walls, x, z, turned, sink);
+         if (distance > MID) return;
+         put(parts.mid.walls, x, z, turned, sink);
+         if (distance < VINE) put(parts.vine.walls, x, z, turned, sink);
+         if (distance < CLOSE) put(parts.close.walls, x, z, turned, sink);
+       },
+-      post(x: number, z: number, sink: number, distance: number) {
+-        if (!parts || distance > FAR || !inView(x, z)) return;
++      post(x: number, z: number, sink: number, distance: number, drawn?: THREE.Vector3) {
++        if (!parts || distance > FAR || !inView(x, z, drawn)) return;
+         put(parts.far.posts, x, z, false, sink);
+         if (distance > MID) return;
+         put(parts.mid.posts, x, z, false, sink);
+@@ -168,5 +169,5 @@ export function useDressing(air: Air, tier: QualityTier) {
+         parts.meshes.forEach((mesh, i) => (mesh.count = parts.on[i].count));
+       }
+     };
+-  }, [parts, eye]);
++  }, [parts, eye, deckY, stretch]);
+ }
+diff --git a/13-labyrinth/gravel.tsx b/13-labyrinth/gravel.tsx
+index d1a11584e760a35e34cf99934c7f28c04f5aaaee..49619a570d42ca63ce3c632d40759d8ef1ec5414 100644
+--- a/13-labyrinth/gravel.tsx
++++ b/13-labyrinth/gravel.tsx
+@@ -2,7 +2,7 @@
+ 
+ import { useEffect, useMemo } from "react";
+ import * as THREE from "three/webgpu";
+-import { attribute, cameraPosition, color, dot, float, floor, fract, length, mix, normalGeometry, output, positionGeometry, sin, smoothstep, vec3, vec4 } from "three/tsl";
++import { abs, attribute, cameraPosition, color, dot, float, floor, fract, length, mix, normalGeometry, output, positionGeometry, sin, smoothstep, vec2, vec3, vec4 } from "three/tsl";
+ import { type Air, fading, made, shape, SPAN, throughMist } from "./hedge-look";
+ import { hash4, wrap } from "./hedge-noise";
+ 
+@@ -42,22 +42,25 @@ function leafGeometry() {
+ 
+ // One kind of thing scattered over the squares round the camera. `chance` of a square having one, between `smallest` and
+ // `largest` across, lifted by `lift` of its size, and coloured by `look` from four numbers of its own.
+-function scatter(air: Air, across: number, geometry: THREE.BufferGeometry, chance: number, smallest: number, largest: number, lift: number, salt: number, look: (own: any) => any) {
++function scatter(air: Air, across: number, geometry: THREE.BufferGeometry, chance: number, smallest: number, largest: number, lift: number, salt: number, stretch: number, halfWidth: number, deckY: number, look: (own: any) => any) {
+   const side = Math.round(across / STEP);
+   const count = side * side;
+   const offsets = new Float32Array(count * 2);
+   for (let j = 0; j < side; j++) for (let i = 0; i < side; i++) offsets.set([i - side / 2, j - side / 2], (j * side + i) * 2);
+   geometry.setAttribute("aCell", new THREE.InstancedBufferAttribute(offsets, 2));
+   const material = made(new THREE.MeshStandardNodeMaterial({ roughness: 0.85, metalness: 0, side: THREE.DoubleSide }));
+-  const cell = floor(cameraPosition.xz.div(STEP)).add(attribute("aCell", "vec2")) as any;
++  const cameraXZ = vec2(cameraPosition.x, cameraPosition.z.div(stretch));
++  const cell = floor(cameraXZ.div(STEP)).add(attribute("aCell", "vec2")) as any;
+   const own = hash4(wrap(cell, PER_COPY).add(salt)) as any;
+   const centre = cell.add(own.xy.mul(0.8).add(0.1)).mul(STEP) as any;
+   // Most squares are bare: the drawn ground carries the rest. Bigger ones are fewer.
+   const size = float(smallest)
+     .add(own.z.mul(own.z).mul(largest - smallest))
+     .mul(smoothstep(chance + 0.05, chance, own.w)) as any;
+-  const away = length(centre.sub(cameraPosition.xz)) as any;
+-  const near = smoothstep(across * 0.5, across * 0.36, away) as any;
++  const away = length(centre.sub(cameraXZ)) as any;
++  const onDeck = smoothstep(halfWidth + 0.35, halfWidth, abs(centre.x));
++  const closeToDeck = smoothstep(12, 6, abs(cameraPosition.y.sub(deckY)));
++  const near = smoothstep(across * 0.5, across * 0.36, away).mul(onDeck).mul(closeToDeck) as any;
+   const turn = own.w.mul(40).add(own.x.mul(9)) as any;
+   const c = sin(turn.add(1.5708)) as any;
+   const s = sin(turn) as any;
+@@ -75,17 +78,17 @@ function scatter(air: Air, across: number, geometry: THREE.BufferGeometry, chanc
+   return instanced;
+ }
+ 
+-export function Gravel({ air, across }: { air: Air; across: number }) {
++export function Gravel({ air, across, stretch = 1, halfWidth = 2000, deckY = 0 }: { air: Air; across: number; stretch?: number; halfWidth?: number; deckY?: number }) {
+   const meshes = useMemo(
+     () => [
+-      scatter(air, across, pebbleGeometry(), 0.4, 0.006, 0.028, 0.15, 0, (own) =>
++      scatter(air, across, pebbleGeometry(), 0.4, 0.006, 0.028, 0.15, 0, stretch, halfWidth, deckY, (own) =>
+         mix(mix(color("#8e7f66"), color("#d0bf9c"), fract(own.x.mul(7.3))), color("#5c554a"), smoothstep(0.85, 0.95, fract(own.y.mul(5.1))))
+       ),
+-      scatter(air, across, leafGeometry(), 0.06, 0.018, 0.034, 0.1, 17, (own) =>
++      scatter(air, across, leafGeometry(), 0.06, 0.018, 0.034, 0.1, 17, stretch, halfWidth, deckY, (own) =>
+         mix(mix(color("#6b4a1f"), color("#a07e30"), fract(own.x.mul(17.3))), color("#3b2a17"), smoothstep(0.6, 1, fract(own.y.mul(5.9))))
+       )
+     ],
+-    [air, across]
++    [air, across, stretch, halfWidth, deckY]
+   );
+   useEffect(
+     () => () => {
+diff --git a/13-labyrinth/growth.ts b/13-labyrinth/growth.ts
+index c8f100a17e88a3877af8fcad6d8c70291fc863da..9e61618401693358ebb06c316a1826103c9eb748 100644
+--- a/13-labyrinth/growth.ts
++++ b/13-labyrinth/growth.ts
+@@ -578,7 +578,7 @@ export function vineGeometry(x: number, z: number, ends: boolean, seed: number,
+ export function cardMaterial(air: Air, reach: { fly: number; walk: number; from?: number }) {
+   // Leaves are no mirrors: a third of the usual sheen, or every one tipped up to the sky is turned blue by it.
+   const material = made(new THREE.MeshPhysicalNodeMaterial({ roughness: 0.6, metalness: 0, specularIntensity: 0.35, side: THREE.DoubleSide, alphaTest: 0.5 }));
+-  const { at: place, world, own } = placement();
++  const { at: place, distance, own } = placement();
+   const rootLocal = attribute("aRoot", "vec3") as any;
+   const surface = attribute("aSurface", "vec3") as any;
+   const kinds = attribute("aKind", "vec2") as any;
+@@ -587,7 +587,7 @@ export function cardMaterial(air: Air, reach: { fly: number; walk: number; from?
+   const seed = kinds.y as any;
+   const root = place(rootLocal);
+   const far = mix(float(reach.fly), float(reach.walk), walkAmount) as any;
+-  const away = length(world(rootLocal).sub(cameraPosition)) as any;
++  const away = distance(rootLocal);
+   // A coarse level of detail also gives way to a fine one nearer than `from`.
+   const near = (reach.from ? smoothstep(far, far.mul(0.72), away).mul(smoothstep(reach.from * 0.72, reach.from, away)) : smoothstep(far, far.mul(0.72), away)) as any;
+   const shown = select(fract(own.x.add(group.x.mul(0.6180339))).lessThan(group.y), float(1), float(0)) as any;
+@@ -806,10 +806,10 @@ function mergeGeometries(parts: THREE.BufferGeometry[]) {
+ 
+ export function stoneMaterial(air: Air, reach: number) {
+   const material = made(new THREE.MeshStandardNodeMaterial({ roughness: 0.85, metalness: 0 }));
+-  const { world, own } = placement();
++  const { distance, own } = placement();
+   const stone = attribute("aStone", "vec4") as any;
+   const group = attribute("aGroup", "vec2") as any;
+-  const near = smoothstep(reach, reach * 0.75, length(world(stone.xyz).sub(cameraPosition))) as any;
++  const near = smoothstep(reach, reach * 0.75, distance(stone.xyz)) as any;
+   const shown = select(fract(own.y.add(group.x.mul(0.6180339))).lessThan(group.y), float(1), float(0)) as any;
+   shape(material, positionGeometry.sub(stone.xyz).mul(near.mul(shown)).add(stone.xyz));
+ 
+@@ -891,9 +891,9 @@ export function meshyLeafGeometry(x: number, z: number, ends: boolean, seed: num
+ // forward from it, the edges a little darker), waxy, lit on both faces, shrunk away toward their middles beyond reach.
+ export function meshyLeafMaterial(air: Air, reach: number) {
+   const material = made(new THREE.MeshStandardNodeMaterial({ roughness: 0.55, metalness: 0, side: THREE.DoubleSide }));
+-  const { world } = placement();
++  const { distance } = placement();
+   const leaf = attribute("aStone", "vec4") as any;
+-  const near = smoothstep(reach, reach * 0.75, length(world(leaf.xyz).sub(cameraPosition))) as any;
++  const near = smoothstep(reach, reach * 0.75, distance(leaf.xyz)) as any;
+   shape(material, positionGeometry.sub(leaf.xyz).mul(near).add(leaf.xyz));
+   const on = attribute("aLeaf", "vec2") as any;
+   const w = abs(on.y) as any;
+diff --git a/13-labyrinth/hedge-look.ts b/13-labyrinth/hedge-look.ts
+index 7a23c6063d51636955068c01b4315945ebc56d46..5afc9c372d1eada4c0a46c7f9eac55344c1a209e 100644
+--- a/13-labyrinth/hedge-look.ts
++++ b/13-labyrinth/hedge-look.ts
+@@ -1,10 +1,13 @@
+ import * as THREE from "three/webgpu";
+ import {
++  Fn,
++  If,
+   abs,
+   attribute,
+   cameraPosition,
+   color,
+   cameraViewMatrix,
++  cameraWorldMatrix,
+   cos,
+   cross,
+   dFdx,
+@@ -19,9 +22,10 @@ import {
+   length,
+   max,
+   mix,
++  modelWorldMatrix,
+   normalGeometry,
+   normalView,
+-  normalWorld,
++  normalWorldGeometry,
+   normalize,
+   output,
+   positionGeometry,
+@@ -43,8 +47,10 @@ import {
+ } from "three/tsl";
+ 
+ import { mulberry32 } from "../shared/engine/random";
++import { CELL, MAZE_PERIOD, MAZE_SIZE } from "./hedge-maze";
+ import { fractal2, fractal3, hash4, hash43, leafCells, leafLength, noise2, noise3, stoneCells } from "./hedge-noise";
+-import { bend, drawn } from "./warp";
++import { TWIN, TWIST } from "./twin";
++import { bend, drawn, pairedPosition, warp } from "./warp";
+ 
+ /* eslint-disable @typescript-eslint/no-explicit-any -- TSL's node types do not model every operator. */
+ 
+@@ -68,7 +74,7 @@ export function shape(material: THREE.NodeMaterial, position: any) {
+ }
+ 
+ // The size of the maze: a cell is a stretch of path with a hedge along two of its sides.
+-export const CELL = 2.7;
++export { CELL };
+ export const THICK = 0.95;
+ export const HEIGHT = 2.45;
+ // How far past a post's face a wall reaches, so that its rounded end is always buried in the post.
+@@ -76,8 +82,8 @@ const TUCK = 0.2;
+ export const WALL_LENGTH = CELL - THICK + TUCK * 2;
+ // One copy of the maze, 40 cells across, in metres. Every pattern repeats exactly this often, so that the camera can be
+ // carried back a copy without anything changing under it. Noise is given how many of its cells span one copy.
+-export const SPAN = 108;
+-const COPY_CELLS = 40;
++export const SPAN = MAZE_PERIOD;
++const COPY_CELLS = MAZE_SIZE;
+ 
+ // How tall each hedge stands against the rest: a little over or under, rolling gently across the maze, so that the tops
+ // are not all one level but neighbours stand nearly even. Waves a whole number of times across a copy of the maze, so a
+@@ -100,6 +106,8 @@ export const sharedAir: { current: Air | null } = { current: null };
+ export function createAir() {
+   const air = {
+     sun: uniform(new THREE.Vector3(-0.36, 0.11, -0.93).normalize()),
++    localSun: uniform(new THREE.Vector3(-0.36, 0.11, -0.93).normalize()),
++    roll: uniform(new THREE.Vector2(1, 0)),
+     sunColour: uniform(new THREE.Color("#ffc07a")),
+     mist: uniform(new THREE.Color("#b9a084")),
+     glow: uniform(new THREE.Color("#ffc681")),
+@@ -129,6 +137,13 @@ export function createAir() {
+   return air;
+ }
+ 
++// Rotate directions back into the atmosphere's upright frame, even as the walker turns over.
++const localSky = (direction: any, air: Air): any => vec3(
++  direction.x.mul(air.roll.x).add(direction.y.mul(air.roll.y)),
++  direction.y.mul(air.roll.x).sub(direction.x.mul(air.roll.y)),
++  direction.z
++);
++
+ // The mist's colour looking one way: brighter and warmer toward the sun.
+ export const mistColour = (air: Air, direction: any): any => {
+   const toward = max(dot(direction, air.sun), float(0)) as any;
+@@ -140,7 +155,11 @@ export const mistColour = (air: Air, direction: any): any => {
+ // Both are measured to where a surface is drawn, which in a bent world is not where it lies.
+ export const mistAmount = (air: Air): any => {
+   const distance = length(drawn.sub(cameraPosition)) as any;
+-  const low = max(drawn.y.add(cameraPosition.y).mul(0.5), float(0)) as any;
++  const inner = air.roll.x.lessThan(0);
++  const gap = select(warp.helix.greaterThan(0.5), float(TWIST.gap), float(TWIN.gap));
++  const height = select(inner, gap.sub(positionWorld.y), positionWorld.y) as any;
++  const eyeHeight = select(inner, gap.sub(cameraPosition.y), cameraPosition.y) as any;
++  const low = max(select(warp.twin.add(warp.helix).greaterThan(0.5), height.max(0).add(eyeHeight.max(0)), drawn.y.add(cameraPosition.y)).mul(0.5), float(0)) as any;
+   const thick = air.density.mul(float(0.45).add(exp(low.div(-1.1)).mul(air.lying).mul(4))) as any;
+   // Clear for the first few metres, so what is close keeps its colour and the mist gathers behind it.
+   return max(float(1).sub(exp(distance.sub(air.clear).max(0).mul(thick).negate())), smoothstep(air.far.mul(0.6), air.far, distance));
+@@ -149,7 +168,7 @@ export const mistAmount = (air: Air): any => {
+ // Looking up, the mist is the sky's own blue, so that a bent world's maze high overhead goes into the sky around it.
+ export const throughMist = (air: Air, lit: any): any => {
+   const direction = normalize(drawn.sub(cameraPosition)) as any;
+-  const sky = mix(mistColour(air, direction), air.zenith, smoothstep(0.02, 0.55, direction.y).mul(0.85));
++  const sky = mix(mistColour(air, direction), air.zenith, smoothstep(0.02, 0.55, localSky(direction, air).y).mul(0.85));
+   return mix(lit, sky, mistAmount(air));
+ };
+ 
+@@ -171,6 +190,19 @@ export function bumped(height: any) {
+ // A direction in the world, turned into the view's frame, to tip a normal by.
+ export const toView = (v: any): any => cameraViewMatrix.mul(vec4(v, 0)).xyz;
+ 
++// Twin Helix has a cross-axis slope even beside the camera. Transport the detailed surface normal by the inverse
++// transpose of the helix mapping so the lighting and the WebGPU screen-space pass see the slope of the drawn wall.
++function helixNormal(viewNormal: any) {
++  const n = cameraWorldMatrix.mul(vec4(viewNormal, 0)).xyz;
++  const rate = warp.curvature.mul(TWIST.twistRate);
++  const angle = positionWorld.z.sub(warp.viewer.z).mul(rate);
++  const c = cos(angle);
++  const s = sin(angle);
++  const z = n.z.add(rate.mul(positionWorld.y.sub(TWIST.gap / 2).mul(n.x).sub(positionWorld.x.mul(n.y))));
++  const curved = toView(vec3(n.x.mul(c).sub(n.y.mul(s)), n.x.mul(s).add(n.y.mul(c)), z));
++  return select(warp.helix.greaterThan(0.5), normalize(curved), viewNormal);
++}
++
+ // Finer than a pixel, detail only flickers. This fades it out before it gets there.
+ export const resolved = (p: any, frequency: number): any => float(1).sub(smoothstep(0.15, 0.5, (length(fwidth(p)) as any).mul(frequency)));
+ 
+@@ -188,7 +220,7 @@ const swellFrom = (big: any, up: any): any => big.mul(0.075).mul(float(1).sub(up
+ export const swellAt = (p: any, up: any): any => swellFrom(lumps(p), up);
+ 
+ // Where each instance stands grown, and the turn a quarter round that walls running north to south are given. `at` gives
+-// a point in the maze's own copy, for patterns; `world` gives it where it really stands, for distances from the camera.
++// a point in the maze's own copy, for patterns.
+ export const placement = () => {
+   const rest = attribute("aRest", "vec4") as any;
+   const turned = rest.z.greaterThan(0.5);
+@@ -196,11 +228,22 @@ export const placement = () => {
+   // Which copy an instance stands in, worked out from its cell, so a wall and the post its end is buried in agree.
+   const copy = floor(rest.xy.div(CELL).sub(0.49).div(COPY_CELLS)).mul(SPAN) as any;
+   const origin = vec3(rest.x.sub(copy.x), 0, rest.y.sub(copy.y));
++  // Decorations shrink into the wall with distance. On a paired deck their roots follow the same group transform
++  // and bend as the drawn mesh, including the translation and reflection of the opposite deck.
++  const distance = (local: any): any => Fn(() => {
++    const chart = vec3(rest.x, 0, rest.y).add(turn(local));
++    const point = chart.toVar();
++    If(warp.twin.add(warp.helix).greaterThan(0.5), () => {
++      const world = modelWorldMatrix.mul(vec4(chart.sub(vec3(0, rest.w, 0)), 1)).xyz;
++      point.assign(pairedPosition(world, warp.viewer, warp.curvature));
++    });
++    return length(point.sub(cameraPosition));
++  })();
+   return {
+     rest,
+     turn,
+     at: (local: any): any => origin.add(turn(local)),
+-    world: (local: any): any => vec3(rest.x, 0, rest.y).add(turn(local)),
++    distance,
+     // A number from 0 to 1 for each hedge, and others from it.
+     own: hash4(origin.xz.mul(3.7).floor()) as any
+   };
+@@ -305,7 +348,7 @@ export const leafGreen = (own: any, young: any, kind: any): any => {
+ // Every hedge in the maze, walls and posts alike. Each instance carries where it stands when fully grown, whether it
+ // is turned a quarter round, and how far it has sunk, so that the leaves sink with it rather than sliding over it.
+ // Far off, where a leaf is smaller than a pixel, the leaves are left out and only the colour they make is kept.
+-export function hedgeMaterial(air: Air, far = false) {
++export function hedgeMaterial(air: Air, far = false, up = 1) {
+   // Leaves are no mirrors: a third of the usual sheen, or every leaf tipped up to the sky is turned blue by it.
+   const material = made(new THREE.MeshPhysicalNodeMaterial({ roughness: 0.6, metalness: 0, specularIntensity: 0.35 }));
+   // Named for styles.ts, which restyles each kind of surface.
+@@ -324,9 +367,9 @@ export function hedgeMaterial(air: Air, far = false) {
+   ) as any;
+   const height = at.y as any;
+ 
+-  // Leaves are laid out on whichever face of the box this is: across the top any way at all, down the sides mostly
+-  // pointing up toward the light.
+-  const n = abs(normalWorld) as any;
++  // Keep the leaf projection in chart space. Picking a face from the perturbed lighting normal would swap projection
++  // axes on individual leaves, especially where a wall is steeply twisted in the drawn world.
++  const n = abs(normalWorldGeometry) as any;
+   const onTop = n.y.greaterThan(max(n.x, n.z));
+   const facingX = n.x.greaterThan(n.z);
+   const plane = select(onTop, at.xz, select(facingX, at.zy, at.xy)) as any;
+@@ -340,7 +383,7 @@ export function hedgeMaterial(air: Air, far = false) {
+   const spray = sprays.x as any;
+   // Long stretches darker and bluer, like yew, or brighter, like privet, drifting from one to the other through the maze.
+   const kind = smoothstep(-0.35, 0.45, slow.z.mul(1.6)) as any;
+-  const crown = smoothstep(HEIGHT - 0.45, HEIGHT, height).add(smoothstep(0.4, 0.9, normalWorld.y)).min(1) as any;
++  const crown = smoothstep(HEIGHT - 0.45, HEIGHT, height).add(smoothstep(0.4, 0.9, normalWorldGeometry.y.mul(up))).min(1) as any;
+   const outward = smoothstep(-0.3, 0.5, big.add(spray.mul(0.35))) as any;
+   // Into the hedge, between the clumps, it is dark.
+   const into = smoothstep(-0.95, -0.25, big.add(spray.mul(0.4))) as any;
+@@ -350,8 +393,9 @@ export function hedgeMaterial(air: Air, far = false) {
+   if (far) {
+     let colour: any = leafGreen(spray.mul(0.2).add(0.5), smoothstep(0.55, 1.05, spray.mul(0.2).add(crown.mul(0.5)).add(outward.mul(0.15))).mul(0.6), kind);
+     colour = mix(colour, color("#2a2116"), smoothstep(0.55, 0.05, height).mul(0.5));
+-    material.normalNode = bumped(bulge.mul(0.025).add(spray.mul(0.01)));
+-    material.colorNode = fading(air, colour.mul(mix(float(0.3), float(0.62), into)).mul(foot).mul(outward.mul(0.3).add(0.85)));
++    material.normalNode = helixNormal(bumped(bulge.mul(0.025).add(spray.mul(0.01))));
++    const leaf = colour.mul(mix(float(0.3), float(0.62), into)).mul(foot).mul(outward.mul(0.3).add(0.85));
++    material.colorNode = fading(air, leaf);
+     material.roughnessNode = float(0.84);
+     material.outputNode = vec4(throughMist(air, (output as any).rgb), 1) as any;
+     return material;
+@@ -401,7 +445,7 @@ export function hedgeMaterial(air: Air, far = false) {
+     .add(spray.mul(0.014))
+     .add(leafShape.max(-0.2).mul(0.006).mul(fine))
+     .sub(float(1).sub(covered).mul(0.012).mul(fine));
+-  material.normalNode = normalize(bumped(relief).add(toView(axisU.mul(tilt.x).add(axisV.mul(tilt.y)))));
++  material.normalNode = helixNormal(normalize(bumped(relief).add(toView(axisU.mul(tilt.x).add(axisV.mul(tilt.y))))));
+ 
+   // Deep green, lighter where it bulges out to the light, with this year's growth yellow-green along the top.
+   const young = smoothstep(0.55, 1.05, leaf.w.mul(0.5).add(spray.mul(0.3)).add(crown.mul(0.5))).mul(0.8) as any;
+@@ -438,10 +482,10 @@ export function hedgeMaterial(air: Air, far = false) {
+ // The ground: raked gravel down the paths, and a bed of bare earth under each hedge, which stays a while after the hedge
+ // has sunk and is gravelled over again. `beds` holds, for each cell, how much earth lies along its east side and its south.
+ // Grass and moss creep out from the foot of each hedge, and the hedges have dropped leaves along the edges of the paths.
+-export function groundMaterial(air: Air, beds: THREE.DataTexture, size: number) {
++export function groundMaterial(air: Air, beds: THREE.DataTexture, size: number, stretch = 1) {
+   const material = made(new THREE.MeshStandardNodeMaterial({ roughness: 0.9, metalness: 0 }));
+   material.name = "ground";
+-  const world = positionWorld.xz as any;
++  const world = vec2(positionWorld.x, positionWorld.z.div(stretch)) as any;
+   // The ground in the maze's own copy: the pattern repeats with the maze.
+   const p = world.sub(floor(world.div(SPAN)).mul(SPAN)) as any;
+   const cell = floor(p.div(CELL)) as any;
+@@ -517,7 +561,7 @@ export function groundMaterial(air: Air, beds: THREE.DataTexture, size: number)
+   ground = mix(ground, leafColour, isLeaf);
+   const grassHeight = blades.x.mul(0.0025).mul(fineBlades).mul(grassy) as any;
+   const leafHeight = isLeaf.mul(0.002).add(isLeaf.mul(abs(fallen.y)).mul(0.01)) as any;
+-  material.normalNode = bumped(mix(gravelHeight, clods.mul(0.012), bed).mul(float(1).sub(grassy.mul(0.7))).add(grassHeight).add(leafHeight));
++  material.normalNode = helixNormal(bumped(mix(gravelHeight, clods.mul(0.012), bed).mul(float(1).sub(grassy.mul(0.7))).add(grassHeight).add(leafHeight)));
+   material.colorNode = fading(air, ground);
+   material.roughnessNode = mix(mix(mix(float(0.86), float(0.97), bed), float(0.8), grassy), float(0.65), isLeaf);
+   material.outputNode = vec4(throughMist(air, (output as any).rgb), 1) as any;
+@@ -528,10 +572,11 @@ export function groundMaterial(air: Air, beds: THREE.DataTexture, size: number)
+ export function skyMaterial(air: Air) {
+   const material = made(new THREE.MeshBasicNodeMaterial({ side: THREE.BackSide, depthWrite: false, fog: false }), false);
+   material.name = "sky";
+-  const direction = normalize(positionWorld.sub(cameraPosition)) as any;
++  const worldDirection = normalize(positionWorld.sub(cameraPosition)) as any;
++  const direction = localSky(worldDirection, air);
+   const up = direction.y as any;
+-  const toward = max(dot(direction, air.sun), float(0)) as any;
+-  const horizon = mistColour(air, direction);
++  const toward = max(dot(direction, air.localSun), float(0)) as any;
++  const horizon = mistColour(air, worldDirection);
+   const sky = mix(horizon, air.zenith, smoothstep(0.02, 0.55, up).mul(0.85)) as any;
+   const sun = (air.glow as any).mul(pow(toward, float(2400)).mul(6).mul(air.disc).add(pow(toward, float(220)).mul(0.5)).add(pow(toward, float(14)).mul(0.12))) as any;
+   // High thin cloud, streaked out by the wind, lit pink and gold from below on the sun's side and going grey-blue away
+@@ -640,7 +685,7 @@ export function sprigGeometry(x: number, z: number, density: number, seed: numbe
+ export function sprigMaterial(air: Air) {
+   // As little sheen as the hedge, or each sprig facing the low sun flashes like a drop of water.
+   const material = made(new THREE.MeshPhysicalNodeMaterial({ roughness: 0.7, metalness: 0, specularIntensity: 0.3, side: THREE.DoubleSide, alphaTest: 0.5 }));
+-  const { turn, at: place, world } = placement();
++  const { turn, at: place, distance } = placement();
+   const rootLocal = attribute("aRoot", "vec3") as any;
+   const surface = attribute("aSurface", "vec3") as any;
+   const root = place(rootLocal);
+@@ -648,7 +693,7 @@ export function sprigMaterial(air: Air) {
+   // Each sprig stirs a little in the evening air, more at its tip.
+   const stir = sin(time.mul(1.7).add(root.x.mul(1.3)).add(root.z.mul(0.9))).mul(0.006).mul(v) as any;
+   // Further off they shrink back into the hedge, where they would only be a costly shimmer.
+-  const near = smoothstep(17, 11, length(world(rootLocal).sub(cameraPosition))) as any;
++  const near = smoothstep(17, 11, distance(rootLocal)) as any;
+   const card = positionGeometry.sub(rootLocal).mul(near).add(rootLocal) as any;
+   shape(material, card.add(surface.mul(swellAt(root, surface.y))).add(vec3(stir, 0, stir.mul(0.6))));
+ 
+diff --git a/13-labyrinth/hedge-maze.ts b/13-labyrinth/hedge-maze.ts
+index 2eff72e461cc1bb06a029c133c7860ea7eeeaa03..4886e11896093a99fcdc59cb940b012876a9f700 100644
+--- a/13-labyrinth/hedge-maze.ts
++++ b/13-labyrinth/hedge-maze.ts
+@@ -1,5 +1,9 @@
+ import { mulberry32 } from "../shared/engine/random";
+ 
++export const MAZE_SIZE = 40;
++export const CELL = 2.7;
++export const MAZE_PERIOD = MAZE_SIZE * CELL;
++
+ // A perfect maze on a small torus, laid over the ground again and again, so that it reaches past the fog in every
+ // direction. Each cell has a wall on its east side and one on its south side; a wall's index is the cell's twice, plus
+ // one for the south. Being a torus, it has no edge to run into, and the copy the camera stands in is the only one seen.
+@@ -26,7 +30,8 @@ export class Maze {
+   private queue: Int32Array;
+   private stamp = 0;
+ 
+-  constructor(size: number, seed: number) {
++  // A strip keeps the original wall indices but seals its axial edges.
++  constructor(size: number, seed: number, private readonly stripHalf = 0) {
+     this.size = size;
+     const walls = size * size * 2;
+     this.up = new Uint8Array(walls).fill(1);
+@@ -45,13 +50,17 @@ export class Maze {
+   private carve() {
+     const { size } = this;
+     const visited = new Uint8Array(size * size);
+-    const stack = [Math.floor(this.random() * size * size)];
++    const start = Math.floor(this.random() * size * size);
++    const stack = [this.stripHalf ? start - start % size : start];
+     visited[stack[0]] = 1;
+     const options: number[] = [];
+     while (stack.length) {
+       const cell = stack[stack.length - 1];
+       options.length = 0;
+-      for (let way = 0; way < 4; way++) if (!visited[this.neighbour(cell, way)]) options.push(way);
++      for (let way = 0; way < 4; way++) {
++        const next = this.neighbour(cell, way);
++        if (next >= 0 && !visited[next]) options.push(way);
++      }
+       if (!options.length) {
+         stack.pop();
+         continue;
+@@ -70,9 +79,10 @@ export class Maze {
+     const { size } = this;
+     const i = cell % size;
+     const j = (cell - i) / size;
+-    if (way === 0) return j * size + ((i + 1) % size);
++    if (this.stripHalf && i >= this.stripHalf && i < size - this.stripHalf) return -1;
++    if (way === 0) return this.stripHalf && i === this.stripHalf - 1 ? -1 : j * size + ((i + 1) % size);
+     if (way === 1) return ((j + 1) % size) * size + i;
+-    if (way === 2) return j * size + ((i + size - 1) % size);
++    if (way === 2) return this.stripHalf && i === size - this.stripHalf ? -1 : j * size + ((i + size - 1) % size);
+     return ((j + size - 1) % size) * size + i;
+   }
+ 
+@@ -135,11 +145,13 @@ export class Maze {
+     for (let attempt = 0; attempt < 24; attempt++) {
+       const i = (ci + Math.round((this.random() * 2 - 1) * reach) + size) % size;
+       const j = (cj + Math.round((this.random() * 2 - 1) * reach) + size) % size;
++      if (this.stripHalf && i >= this.stripHalf && i < size - this.stripHalf) continue;
+       const a = j * size + i;
+       const way = Math.floor(this.random() * 4);
++      const b = this.neighbour(a, way);
++      if (b < 0) continue;
+       const opened = this.wall(a, way);
+       if (!this.up[opened] || this.moving(opened, now)) continue;
+-      const b = this.neighbour(a, way);
+       const path = this.path(a, b, 70);
+       if (!path || path.length < 3) continue;
+       // Not the first or last stretch of the loop, which would only swing the opening round a corner.
+@@ -168,7 +180,7 @@ export class Maze {
+       if (cell === b) break;
+       for (let way = 0; way < 4; way++) {
+         const next = this.neighbour(cell, way);
+-        if (seen[next] === mark || this.up[this.wall(cell, way)]) continue;
++        if (next < 0 || seen[next] === mark || this.up[this.wall(cell, way)]) continue;
+         seen[next] = mark;
+         via[next] = cell * 4 + way;
+         queue[tail++] = next;
+diff --git a/13-labyrinth/hedge.tsx b/13-labyrinth/hedge.tsx
+index 052fbffd2a9128df33631edd4000d2055195040e..c3cc3cbdd518b5a45f63410fbbf8bb1d681c55b9 100644
+--- a/13-labyrinth/hedge.tsx
++++ b/13-labyrinth/hedge.tsx
+@@ -14,14 +14,15 @@ import { sound } from "../shared/engine/sound";
+ import { useLook } from "../shared/engine/Stage";
+ import { StudioEnvironment } from "../shared/engine/studio";
+ import { CELL, createAir, groundMaterial, hedgeGeometry, hedgeMaterial, HEIGHT, sharedAir, skyMaterial, sprigGeometry, sprigMaterial, tallness, THICK, WALL_LENGTH, type Air } from "./hedge-look";
+-import { Maze } from "./hedge-maze";
++import { MAZE_SIZE, Maze } from "./hedge-maze";
+ import { useDressing } from "./dressing";
+ import type { QualityTier } from "../shared/engine/types";
+ import { trafficMesh } from "./tech";
+ import { Bunnies } from "./bunnies";
+ import { Adapt, Birds, Fireflies } from "./life";
+ import { Gravel } from "./gravel";
+-import type { StudyView } from "./view";
++import { INNER_STRETCH, inTwinColumn, TWIN, TWIN_COLUMNS, TWIST, TWIST_REACH, twinBorder, twinFrame } from "./twin";
++import { aim, inSight, sight, type StudyView } from "./view";
+ import { farReach, stepStudies, type Study, trackViewer, warp } from "./warp";
+ 
+ /* eslint-disable @typescript-eslint/no-explicit-any -- TSL's node types do not model every operator. */
+@@ -34,13 +35,14 @@ export const VIEW: StudyView = { position: [-13.5, 4.2, 5.4], target: [-15.85, 3
+ 
+ // Cells across the maze, which repeats beyond the mist, and how many cells out from the camera are drawn on each tier.
+ // Walls nearer than NEAR get the finely made hedge.
+-export const SIZE = 40;
++export const SIZE = MAZE_SIZE;
+ const REACH = { high: 20, medium: 16, low: 12 };
+ const NEAR = 24;
+ // How deep a sunken hedge goes, so that nothing of it shows through the ground.
+ export const SINK = HEIGHT + 0.4;
+ // How far up each wall stands this frame, 0 sunk to 1 grown, for walking to bump into.
+ export const liveHeights: { current: Float32Array | null } = { current: null };
++export const innerHeights: typeof liveHeights = { current: null };
+ // When, by the page's clock, every hedge had finished rising out of the ground at the start.
+ export const hedgesUp = { at: Infinity };
+ // Seconds between the maze's own changes, somewhere near where the camera is looking.
+@@ -59,14 +61,9 @@ export function Hedge({ study = "flat" }: { study?: Study }) {
+   useLook(LOOK);
+   // The ambience is chosen in the settings, and played by the day: see sounds.ts.
+ 
+-  // The earth under each hedge, as the ground shader reads it: east side in red, south side in green.
+-  const beds = useMemo(() => {
+-    const texture = new THREE.DataTexture(new Uint8Array(size * size * 4), size, size, THREE.RGBAFormat);
+-    texture.magFilter = texture.minFilter = THREE.NearestFilter;
+-    texture.needsUpdate = true;
+-    return texture;
+-  }, [size]);
+-  useEffect(() => () => beds.dispose(), [beds]);
++  const twin = study === "twin";
++  const helix = study === "helix";
++  const dual = twin || helix;
+ 
+   // The mist is as thick on every tier, but comes in to hide the edge sooner on those that draw less of the maze. A bent
+   // world thins it and pushes it back, so that the maze can be seen rising up into the sky.
+@@ -84,21 +81,30 @@ export function Hedge({ study = "flat" }: { study?: Study }) {
+   }, []);
+ 
+   const camera = useThree((state) => state.camera);
++  const scene = useThree((state) => state.scene);
++  useEffect(() => () => { scene.environmentRotation.z = 0; }, [scene]);
+   useFrame((_, delta) => {
++    const roll = dual ? twinFrame.roll : 0;
++    const cosine = Math.cos(roll);
++    const sine = Math.sin(roll);
++    air.roll.value.set(cosine, sine);
++    const sun = air.localSun.value;
++    air.sun.value.set(sun.x * cosine - sun.y * sine, sun.x * sine + sun.y * cosine, sun.z);
++    scene.environmentRotation.z = roll;
+     if (orbitPoint.current) focusDistance.value = Math.max(0.5, camera.position.distanceTo(orbitPoint.current));
+     stepStudies(study, Math.min(delta, 0.1));
+     trackViewer(camera);
+     // The hedges rising and the world bending are heavy while they last, and pass: no reason for Auto to lower the quality.
+     const bending = (amount: number) => amount > 0 && amount < 1;
+-    if (hedgesUp.at === Infinity || bending(warp.ring.value) || bending(warp.fold.value) || bending(warp.twist.value)) holdQuality(2000);
++    if (hedgesUp.at === Infinity || bending(warp.ring.value) || bending(warp.fold.value) || bending(warp.twist.value) || warp.curvature.value < 1) holdQuality(2000);
+     // The air clears early as a study comes in and thickens late as it goes, so that what is up in the sky is never seen
+     // as a sheet of mist.
+     const clear = (amount: number) => 1 - (1 - amount) ** 4;
+     const ring = clear(warp.ring.value);
+     const fold = clear(warp.fold.value);
+     const twist = clear(warp.twist.value);
+-    const bent = Math.max(ring, fold, twist);
+-    air.far.value = far * (1 + ring * 9 + fold * 4 + twist * 3);
++    const bent = Math.max(ring, fold, twist, Number(dual));
++    air.far.value = twin ? far * 5 : helix ? TWIST_REACH * 1.15 : far * (1 + ring * 9 + fold * 4 + twist * 3);
+     // The air in use, for the styles (React may make a second one in development and throw it away).
+     sharedAir.current = air;
+     air.density.value = thick.density * (1 - bent * 0.88);
+@@ -121,15 +127,14 @@ export function Hedge({ study = "flat" }: { study?: Study }) {
+           { position: [0, -6, 0], scale: [30, 0.2, 30], color: "#8a7556", intensity: 0.5 }
+         ]}
+       />
+-      <Mist air={air} />
+-      <Ground air={air} beds={beds} size={size} />
+-      {/* Not remounted when the tier changes: the maze, and where every wall has got to, carry on through it. */}
+-      <Hedges air={air} size={size} reach={reach} beds={beds} />
++      <Mist air={air} gap={helix ? TWIST.gap : TWIN.gap} />
++      <Deck air={air} size={size} reach={reach} active={!dual} />
++      <Deck air={air} size={size} reach={reach} active={dual} world={helix ? "helix" : "twin"} />
++      <Deck air={air} size={size} reach={reach} active={dual} world={helix ? "helix" : "twin"} inner />
+       <Adapt exposure={LOOK.exposure} down={2.2} />
+-      {tier !== "low" && <Gravel air={air} across={tier === "high" ? 9 : 7} />}
+       <Fireflies count={tier === "high" ? 260 : tier === "medium" ? 160 : 70} />
+       <SkyTraffic tier={tier} />
+-      <Bunnies air={air} tier={tier} />
++      <Bunnies key={dual ? "strip" : "legacy"} air={air} tier={tier} twin={dual} />
+       <Birds air={air} count={tier === "low" ? 90 : tier === "medium" ? 180 : 260} flock={tier === "low" ? 36 : 80} skein={tier === "low" ? 11 : 19} />
+     </>
+   );
+@@ -149,18 +154,58 @@ function Sky({ air }: { air: Air }) {
+   );
+ }
+ 
+-// The ground, slid along under the camera a whole metre at a time; its pattern is drawn from where it lies in the world.
+-// Long north to south, and cut into strips, for when the world is bent up into a ring or a fold.
+-function Ground({ air, beds, size }: { air: Air; beds: THREE.DataTexture; size: number }) {
+-  const material = useMemo(() => groundMaterial(air, beds, size), [air, beds, size]);
++type DeckProps = { air: Air; size: number; reach: number; active: boolean; world?: "twin" | "helix"; inner?: boolean };
++
++function Deck({ air, size, reach, active, world, inner = false }: DeckProps) {
++  const band = world === "helix" ? TWIST : world === "twin" ? TWIN : undefined;
++  const stretch = inner && world === "twin" ? INNER_STRETCH : 1;
++  const deckY = inner ? band?.gap ?? 0 : 0;
++  const beds = useMemo(() => {
++    const texture = new THREE.DataTexture(new Uint8Array(size * size * 4), size, size, THREE.RGBAFormat);
++    texture.magFilter = texture.minFilter = THREE.NearestFilter;
++    texture.needsUpdate = true;
++    return texture;
++  }, [size]);
++  useEffect(() => () => beds.dispose(), [beds]);
++  return (
++    <group visible={active} position-y={deckY} scale-y={inner ? -1 : 1} scale-z={stretch}>
++      <Ground air={air} beds={beds} size={size} world={world} stretch={stretch} />
++      <Hedges air={air} size={size} reach={reach} beds={beds} active={active} world={world} inner={inner} />
++      <DeckGravel air={air} halfWidth={band?.halfWidth} deckY={deckY} stretch={stretch} />
++    </group>
++  );
++}
++
++function DeckGravel({ air, halfWidth, deckY, stretch }: { air: Air; halfWidth?: number; deckY: number; stretch: number }) {
++  const { tier } = useQuality();
++  if (tier === "low") return null;
++  return <Gravel air={air} across={tier === "high" ? 9 : 7} stretch={stretch} halfWidth={halfWidth} deckY={deckY} />;
++}
++
++// Rings wrap a full circumference. The spiral ground follows the viewer, aligned with the hedge rows at either end.
++function Ground({ air, beds, size, world, stretch }: { air: Air; beds: THREE.DataTexture; size: number; world?: DeckProps["world"]; stretch: number }) {
++  const dual = !!world;
++  const material = useMemo(() => {
++    const deck = groundMaterial(air, beds, size, stretch);
++    if (dual) deck.side = THREE.DoubleSide;
++    return deck;
++  }, [air, beds, size, dual, stretch]);
+   useEffect(() => () => material.dispose(), [material]);
+   const camera = useThree((state) => state.camera);
+   const mesh = useRef<THREE.Mesh>(null);
+-  useFrame(() => mesh.current?.position.set(Math.round(camera.position.x), 0, Math.round(camera.position.z)));
++  useFrame(() => {
++    if (dual) mesh.current?.position.set(0, 0, Math.floor(camera.position.z / (stretch * CELL)) * CELL);
++    else mesh.current?.position.set(Math.round(camera.position.x), 0, Math.round(camera.position.z));
++  });
++  const plane: [number, number, number, number] = world === "twin"
++    ? [2 * TWIN.halfWidth + THICK, TWIN.period / stretch, 36, 320]
++    : world === "helix"
++      ? [2 * TWIST.halfWidth + THICK, 2 * TWIST_REACH, 36, Math.round(2 * TWIST_REACH / CELL)]
++      : [260, 900, 130, 450];
+   return (
+-    // Drawn after the hedges, so that the depth test spares the costly gravel wherever a hedge stands in front of it.
++    // Drawn after the hedges so the depth test spares the gravel wherever a hedge stands in front of it.
+     <mesh ref={mesh} material={material} rotation={[-Math.PI / 2, 0, 0]} renderOrder={1} receiveShadow frustumCulled={false} raycast={() => null}>
+-      <planeGeometry args={[260, 900, 130, 450]} />
++      <planeGeometry args={plane} />
+     </mesh>
+   );
+ }
+@@ -196,9 +241,11 @@ function Sun({ air }: { air: Air }) {
+     const x = Math.round(focus.x);
+     const z = Math.round(focus.z);
+     const sun = air.sun.value;
++    const gap = warp.twin.value ? TWIN.gap : warp.helix.value ? TWIST.gap : 0;
++    const y = gap * (1 - air.roll.value.x) / 2;
+     // A bent world brings maze from hundreds of metres off into view, all of which the sun must reach, so it goes
+     // further off and lights a wider circle; its shadow still covers only the same circle round what is looked at.
+-    const bent = Math.max(warp.ring.value, warp.fold.value, warp.twist.value);
++    const bent = Math.max(warp.ring.value, warp.fold.value, warp.twist.value, warp.twin.value, warp.helix.value);
+     const away = 160 + bent * 840;
+     light.angle = Math.atan((58 + bent * 470) / away);
+     light.shadow.focus = Math.atan(58 / away) / light.angle;
+@@ -207,8 +254,8 @@ function Sun({ air }: { air: Air }) {
+       light.shadow.camera.far = away + 80;
+       light.shadow.camera.updateProjectionMatrix();
+     }
+-    light.target.position.set(x, 0, z);
+-    light.position.set(x + sun.x * away, sun.y * away, z + sun.z * away);
++    light.target.position.set(x, y, z);
++    light.position.set(x + sun.x * away, y + sun.y * away, z + sun.z * away);
+     light.target.updateMatrixWorld();
+   });
+ 
+@@ -221,7 +268,7 @@ function Sun({ air }: { air: Air }) {
+ }
+ 
+ // Mist lying in the paths, raymarched by the post stack at low resolution so the sun can throw shafts through it.
+-function Mist({ air }: { air: Air }) {
++function Mist({ air, gap }: { air: Air; gap: number }) {
+   const { tier } = useQuality();
+   const centre = useMemo(() => uniform(new THREE.Vector3()), []);
+   const material = useMemo(() => {
+@@ -232,11 +279,12 @@ function Mist({ air }: { air: Air }) {
+       // Carried through every wrap of the camera, so the billows do not jump when it is sent back a period.
+       const p = positionRay.add(worldOffset).add(vec3(time.mul(0.18), 0, time.mul(-0.07)));
+       const billow = sin(p.x.mul(0.41).add(sin(p.z.mul(0.33).add(p.y)))).mul(sin(p.z.mul(0.37).add(sin(p.x.mul(0.29))))).mul(0.5).add(0.5);
+-      const low = exp(max(positionRay.y, float(0)).div(-1.3));
++      const deck = float(TWIN.gap).mul(float(1).sub(air.roll.x)).mul(0.5);
++      const low = exp(max(positionRay.y.sub(deck).mul(air.roll.x), float(0)).div(-1.3));
+       // Thinning out well before the sides of the box, which would otherwise show as a line along the horizon.
+       const out = length(positionRay.xz.sub(centre.xz));
+       const inside = float(1).sub(smoothstep(30, 54, out));
+-      return float(0.012).add(low.mul(0.08)).mul(billow.mul(0.7).add(0.3)).mul(air.density.mul(30)).mul(inside);
++      return float(0.012).add(low.mul(0.08)).mul(billow.mul(0.7).add(0.3)).mul(air.density.mul(30)).mul(inside).mul(air.roll.x.abs());
+     });
+     return volume;
+   }, [air, centre, tier]);
+@@ -252,7 +300,8 @@ function Mist({ air }: { air: Air }) {
+   const camera = useThree((state) => state.camera);
+   const mesh = useRef<THREE.Mesh>(null);
+   useFrame(() => {
+-    mesh.current?.position.set(Math.round(camera.position.x), 4, Math.round(camera.position.z));
++    const cosine = air.roll.value.x;
++    mesh.current?.position.set(Math.round(camera.position.x), gap * (1 - cosine) / 2 + 4 * cosine, Math.round(camera.position.z));
+     if (mesh.current) centre.value.copy(mesh.current.position);
+   });
+ 
+@@ -377,15 +426,21 @@ function place(target: Batch, x: number, z: number, turned: boolean, sink: numbe
+   r[i * 4 + 3] = sink;
+ }
+ 
+-function Hedges({ air, size, reach, beds }: { air: Air; size: number; reach: number; beds: THREE.DataTexture }) {
++function Hedges({ air, size, reach, beds, active, world, inner }: DeckProps & { beds: THREE.DataTexture }) {
+   const camera = useThree((state) => state.camera);
+   const gl = useThree((state) => state.gl);
+   const { tier } = useQuality();
+-
+-  const maze = useMemo(() => new Maze(size, 1313), [size]);
+-  const dress = useDressing(air, tier);
++  const live = inner ? innerHeights : liveHeights;
++  const dual = !!world;
++  const helix = world === "helix";
++  const gap = helix ? TWIST.gap : TWIN.gap;
++  const maze = useMemo(() => new Maze(size, inner ? 8341 : 1313, dual ? TWIN_COLUMNS : 0), [size, dual, inner]);
++  const stretch = inner && world === "twin" ? INNER_STRETCH : 1;
++  const rowCount = helix ? Math.round(2 * TWIST_REACH / CELL) : Math.round(TWIN.period / (stretch * CELL));
++  const deckY = inner ? gap : 0;
++  const dress = useDressing(air, tier, deckY, stretch);
+   // Made once, not again with each tier, so that a change of tier builds no new shaders.
+-  const looks = useMemo(() => ({ material: hedgeMaterial(air), farMaterial: hedgeMaterial(air, true), sprig: sprigMaterial(air) }), [air]);
++  const looks = useMemo(() => ({ material: hedgeMaterial(air, false, inner ? -1 : 1), farMaterial: hedgeMaterial(air, true, inner ? -1 : 1), sprig: sprigMaterial(air) }), [air, inner]);
+   useEffect(
+     () => () => {
+       looks.material.dispose();
+@@ -404,8 +459,9 @@ function Hedges({ air, size, reach, beds }: { air: Air; size: number; reach: num
+     const density = tier === "high" ? 40 : tier === "medium" ? 34 : 16;
+     const far = batch(hedgeGeometry(WALL_LENGTH, THICK, 0.4), farMaterial, walls);
+     const farPosts = batch(hedgeGeometry(THICK, THICK, 0.35), farMaterial, size * size);
+-    const archWalls = arch(WALL_LENGTH, farMaterial, ARCH * 2);
+-    const archPosts = arch(THICK, farMaterial, ARCH);
++    const archCapacity = dual ? Math.round(TWIN.period / CELL) * (TWIN_COLUMNS * 2 + 1) : ARCH;
++    const archWalls = arch(WALL_LENGTH, farMaterial, archCapacity * 2);
++    const archPosts = arch(THICK, farMaterial, archCapacity);
+     return {
+       near,
+       far,
+@@ -417,7 +473,7 @@ function Hedges({ air, size, reach, beds }: { air: Air; size: number; reach: num
+         ? [sprigs(sprigGeometry(CELL - THICK, THICK, density, 7), sprig, near), sprigs(sprigGeometry(THICK, THICK, density, 11), sprig, posts)]
+         : []
+     };
+-  }, [looks, size, tier]);
++  }, [looks, size, tier, dual]);
+ 
+   useEffect(
+     () => () => {
+@@ -431,7 +487,7 @@ function Hedges({ air, size, reach, beds }: { air: Air; size: number; reach: num
+   );
+ 
+   const state = useRef({ clock: 0, next: 2, nextFar: 2, pace: mulberry32(29), risen: false, upBy: Infinity, heights: new Float32Array(size * size * 2), earth: new Float32Array(size * size * 2), sounds: [] as { at: number; x: number; z: number; rising: boolean }[] });
+-  const scratch = useMemo(() => ({ right: new THREE.Vector3(), to: new THREE.Vector3() }), []);
++  const scratch = useMemo(() => ({ right: new THREE.Vector3(), to: new THREE.Vector3(), drawn: new THREE.Vector3(), sight: sight() }), []);
+ 
+   // Which copy of a cell is the one nearest a point, in whole cells of the world.
+   const nearest = (slot: number, around: number) => slot + size * Math.floor((around + size / 2 - slot) / size);
+@@ -439,7 +495,7 @@ function Hedges({ air, size, reach, beds }: { air: Air; size: number; reach: num
+ 
+   // A rustle from wherever a hedge is moving, quieter further off, and from its side of the view.
+   const rustle = (x: number, z: number, rising: boolean) => {
+-    scratch.to.set(x, 1, z).sub(camera.position);
++    scratch.to.set(x, inner ? deckY - 1 : 1, z * stretch).sub(camera.position);
+     const distance = scratch.to.length();
+     scratch.right.setFromMatrixColumn(camera.matrixWorld, 0);
+     const pan = Math.max(-1, Math.min(1, scratch.to.normalize().dot(scratch.right) * 1.2));
+@@ -462,52 +518,86 @@ function Hedges({ air, size, reach, beds }: { air: Air; size: number; reach: num
+ 
+   // A press that does not turn the view rewires the maze where it lands.
+   useEffect(() => {
++    if (!active) return;
+     const dom = gl.domElement;
+-    const press = { x: 0, y: 0, time: 0 };
++    const doc = dom.ownerDocument;
++    const press = { id: -1, x: 0, y: 0, time: 0, locked: false, motion: 0 };
+     const ray = new THREE.Raycaster();
+     const hit = new THREE.Vector3();
+-    const ground = new THREE.Plane(new THREE.Vector3(0, 1, 0), -1);
+-    const down = (event: PointerEvent) => Object.assign(press, { x: event.clientX, y: event.clientY, time: performance.now() });
++    const aim = new THREE.Vector2();
++    const ground = new THREE.Plane(new THREE.Vector3(0, 1, 0), inner ? 1 - deckY : -1);
++    const down = (event: PointerEvent) => Object.assign(press, {
++      id: event.pointerId, x: event.clientX, y: event.clientY, time: performance.now(),
++      locked: doc.pointerLockElement === dom, motion: 0
++    });
++    const move = (event: MouseEvent) => {
++      if (press.id !== -1 && press.locked) press.motion += Math.hypot(event.movementX, event.movementY);
++    };
++    const cancel = () => { press.id = -1; };
+     const up = (event: PointerEvent) => {
+-      if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > 6 || performance.now() - press.time > 400) return;
+-      const rect = dom.getBoundingClientRect();
+-      ray.setFromCamera(new THREE.Vector2(((event.clientX - rect.left) / rect.width) * 2 - 1, -((event.clientY - rect.top) / rect.height) * 2 + 1), camera);
++      if (press.id !== event.pointerId) return;
++      cancel();
++      if (press.locked !== (doc.pointerLockElement === dom)) return;
++      if (dual && (camera.position.y > gap / 2) !== !!inner) return;
++      const motion = press.locked ? press.motion : Math.hypot(event.clientX - press.x, event.clientY - press.y);
++      if (motion > 6 || performance.now() - press.time > 400) return;
++      if (press.locked) aim.set(0, 0);
++      else {
++        const rect = dom.getBoundingClientRect();
++        aim.set(((event.clientX - rect.left) / rect.width) * 2 - 1, -((event.clientY - rect.top) / rect.height) * 2 + 1);
++      }
++      ray.setFromCamera(aim, camera);
+       if (!ray.ray.intersectPlane(ground, hit)) return;
++      const column = Math.floor(hit.x / CELL);
++      if (dual && !inTwinColumn(column)) return;
+       const cx = Math.floor(camera.position.x / CELL);
+-      const cz = Math.floor(camera.position.z / CELL);
+-      const cell = slotOf(Math.floor(hit.z / CELL)) * size + slotOf(Math.floor(hit.x / CELL));
++      const cz = Math.floor(camera.position.z / (stretch * CELL));
++      const cell = slotOf(Math.floor(hit.z / (stretch * CELL))) * size + slotOf(column);
+       for (let i = 0; i < 4; i++) change(cell, 1.5, state.current.clock + i * 0.25, cx, cz);
+     };
+     dom.addEventListener("pointerdown", down);
+     dom.addEventListener("pointerup", up);
++    dom.addEventListener("pointercancel", cancel);
++    dom.addEventListener("mousemove", move);
+     return () => {
+       dom.removeEventListener("pointerdown", down);
+       dom.removeEventListener("pointerup", up);
++      dom.removeEventListener("pointercancel", cancel);
++      dom.removeEventListener("mousemove", move);
+     };
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+-  }, [gl, camera, maze, size]);
++  }, [gl, camera, maze, size, active, dual, gap, deckY, inner, stretch]);
+ 
++  useEffect(() => {
++    const heights = state.current.heights;
++    return () => { if (live.current === heights) live.current = null; };
++  }, [live]);
+   useFrame((_, delta) => {
++    if (!active) return;
+     const run = state.current;
+     const step = Math.min(delta, 1 / 8);
+     run.clock += step;
+     const now = run.clock;
+     const eye = camera;
+     const cx = Math.floor(eye.position.x / CELL);
+-    const cz = Math.floor(eye.position.z / CELL);
++    const cz = Math.floor(eye.position.z / (stretch * CELL));
+     if (!run.risen) {
+       run.risen = true;
+       maze.rise(slotOf(cz) * size + slotOf(cx), now + 0.4);
+       run.upBy = maze.settled();
+-      hedgesUp.at = Infinity;
+     }
+-    if (hedgesUp.at === Infinity && now >= run.upBy) hedgesUp.at = performance.now();
++    if (!inner) {
++      if (now < run.upBy) hedgesUp.at = Infinity;
++      else if (hedgesUp.at === Infinity) hedgesUp.at = performance.now();
++    }
+ 
+     // The maze's own changes, somewhere around what the camera is looking at.
+     if (now > run.next) {
+       run.next = now + EVERY * (0.6 + run.pace() * 0.8);
+       const focus = orbitPoint.current ?? camera.position;
+-      change(slotOf(Math.floor(focus.z / CELL)) * size + slotOf(Math.floor(focus.x / CELL)), 6, now, cx, cz);
++      const column = Math.floor(focus.x / CELL);
++      const wi = dual ? Math.max(-TWIN_COLUMNS, Math.min(TWIN_COLUMNS - 1, column)) : column;
++      change(slotOf(Math.floor(focus.z / (stretch * CELL))) * size + slotOf(wi), 6, now, cx, cz);
+     }
+     // And while the world is bent up into view, changes anywhere in it too, so the walls far up the bend rise and sink.
+     if (now > run.nextFar && farReach()) {
+@@ -523,7 +613,7 @@ function Hedges({ air, size, reach, beds }: { air: Air; size: number; reach: num
+ 
+     // Earth shows as soon as a hedge starts to rise, and once it has sunk is slowly raked over.
+     const { heights, earth } = run;
+-    liveHeights.current = heights;
++    live.current = heights;
+     const texels = beds.image.data as Uint8Array;
+     for (let wall = 0; wall < heights.length; wall++) {
+       const h = maze.height(wall, now);
+@@ -532,46 +622,85 @@ function Hedges({ air, size, reach, beds }: { air: Air; size: number; reach: num
+       texels[(wall >> 1) * 4 + (wall & 1)] = earth[wall] * 255;
+     }
+     beds.needsUpdate = true;
+-    const { near, far, posts, farPosts } = parts;
+-    near.count = far.count = posts.count = farPosts.count = 0;
++    const { near, far, posts, farPosts, archWalls, archPosts } = parts;
++    near.count = far.count = posts.count = farPosts.count = archWalls.count = archPosts.count = 0;
+     dress.start(eye as THREE.PerspectiveCamera);
+     const px = eye.position.x;
+-    const pz = eye.position.z;
+-    for (let j = 0; j < size; j++) {
+-      const wz = nearest(j, cz);
+-      if (Math.abs(wz - cz) > reach) continue;
+-      for (let i = 0; i < size; i++) {
+-        const wx = nearest(i, cx);
+-        if (Math.abs(wx - cx) > reach) continue;
++    const pz = eye.position.z / stretch;
++    const py = dual ? Math.abs(eye.position.y - deckY) : 0;
++    const helixDetail = Math.max(reach * CELL, 38);
++    const middle = gap / 2;
++    const height = deckY + (inner ? -1.2 : 1.2) - middle;
++    const twistRate = helix ? TWIST.twistRate * warp.curvature.value : 0;
++    if (helix) aim(scratch.sight, eye as THREE.PerspectiveCamera);
++    // In Twin Helix a wall's chart distance can be quite different from the distance at which it is seen. Use the
++    // rotated wall centre for detail selection, and keep offscreen walls in the cheaper batches.
++    const distanceTo = (x: number, z: number, distant: boolean, cosine: number, sine: number) => {
++      if (!helix) return distant ? Infinity : Math.hypot(x - px, z - pz, py);
++      const across = z - pz;
++      if (Math.abs(across) > helixDetail) return Infinity;
++      const drawnX = cosine * x - sine * height;
++      const drawnY = sine * x + cosine * height + middle;
++      const distance = Math.hypot(drawnX - px, drawnY - eye.position.y, across);
++      if (distance > helixDetail || (distance > NEAR && !inSight(scratch.sight, drawnX, drawnY, z, 5))) return Infinity;
++      scratch.drawn.set(drawnX, drawnY, z);
++      return distance;
++    };
++    const drawn = helix ? scratch.drawn : undefined;
++    const rows = dual ? rowCount : size;
++    for (let row = 0; row < rows; row++) {
++      const wz = dual ? cz - rowCount / 2 + row : nearest(row, cz);
++      if (!dual && Math.abs(wz - cz) > reach) continue;
++      const j = dual ? slotOf(wz) : row;
++      const columns = dual ? TWIN_COLUMNS * 2 + 1 : size;
++      const eastZ = (wz + 0.5) * CELL;
++      const southZ = (wz + 1) * CELL;
++      const eastAngle = (eastZ - pz) * twistRate;
++      const southAngle = (southZ - pz) * twistRate;
++      const eastCosine = Math.cos(eastAngle);
++      const eastSine = Math.sin(eastAngle);
++      const southCosine = Math.cos(southAngle);
++      const southSine = Math.sin(southAngle);
++      for (let column = 0; column < columns; column++) {
++        const wx = dual ? column - TWIN_COLUMNS - 1 : nearest(column, cx);
++        const i = dual ? slotOf(wx) : column;
++        const border = dual && twinBorder(wx);
++        if (!dual && Math.abs(wx - cx) > reach) continue;
+         const cell = j * size + i;
+-        for (let side = 0; side < 2; side++) {
++        const distant = dual && (py > reach * CELL || Math.abs(wz - cz) > reach || Math.abs(wx - cx) > reach);
++        for (let side = 0; side < (border ? 1 : 2); side++) {
+           const h = heights[cell * 2 + side];
+           if (h < 0.002) continue;
+           const x = (wx + (side ? 0.5 : 1)) * CELL;
+-          const z = (wz + (side ? 1 : 0.5)) * CELL;
+-          const distance = Math.hypot(x - px, z - pz);
+-          place(distance < NEAR ? near : far, x, z, side === 0, (1 - h) * SINK);
+-          dress.wall(x, z, side === 0, (1 - h) * SINK, distance);
++          const z = side ? southZ : eastZ;
++          const sink = (1 - h) * SINK;
++          const distance = distanceTo(x, z, distant, side ? southCosine : eastCosine, side ? southSine : eastSine);
++          if (distance === Infinity) place(archWalls, x, z, side === 0, sink);
++          else {
++            place(distance < NEAR ? near : far, x, z, side === 0, sink);
++            dress.wall(x, z, side === 0, sink, distance, drawn);
++          }
+         }
+         // A post stands at the south-east corner, as tall as the tallest wall that meets it.
+         const east = (j * size + ((i + 1) % size)) * 2 + 1;
+         const south = (((j + 1) % size) * size + i) * 2;
+-        const post = Math.max(heights[cell * 2], heights[cell * 2 + 1], heights[east], heights[south]);
++        const post = Math.max(heights[cell * 2], border ? 0 : heights[cell * 2 + 1], dual && wx === TWIN_COLUMNS - 1 ? 0 : heights[east], heights[south]);
+         if (post < 0.002) continue;
+         const x = (wx + 1) * CELL;
+-        const z = (wz + 1) * CELL;
+-        const distance = Math.hypot(x - px, z - pz);
+-        place(distance < NEAR ? posts : farPosts, x, z, false, (1 - post) * SINK);
+-        dress.post(x, z, (1 - post) * SINK, distance);
++        const sink = (1 - post) * SINK;
++        const distance = distanceTo(x, southZ, distant, southCosine, southSine);
++        if (distance === Infinity) place(archPosts, x, southZ, false, sink);
++        else {
++          place(distance < NEAR ? posts : farPosts, x, southZ, false, sink);
++          dress.post(x, southZ, sink, distance, drawn);
++        }
+       }
+     }
+     dress.finish();
+ 
+-    // Out past the usual reach, wherever the bent world lifts the maze into view, plain boxes.
+-    const { archWalls, archPosts } = parts;
+-    archWalls.count = archPosts.count = 0;
++    // The legacy bends add background walls beyond their usual draw reach.
+     const out = farReach();
+-    if (out) {
++    if (out && !dual) {
+       for (let wz = Math.floor((pz - out.north) / CELL); wz <= Math.ceil((pz + out.south) / CELL); wz++) {
+         for (let wx = Math.floor((px - out.side) / CELL); wx <= Math.ceil((px + out.side) / CELL); wx++) {
+           // Skipping only what the hedges above drew: their nearest copy of each cell, which at full reach leaves one
+diff --git a/13-labyrinth/index.tsx b/13-labyrinth/index.tsx
+index 472b7cf28162255bcd81a05efaa5c0a877d75d26..85f16fd060c5e498b9908e2e7798e248204d3e6c 100644
+--- a/13-labyrinth/index.tsx
++++ b/13-labyrinth/index.tsx
+@@ -1,164 +1,254 @@
+ "use client";
+ 
+ import { useFrame, useThree } from "@react-three/fiber";
+-import { useEffect, useRef } from "react";
++import { useEffect, useLayoutEffect, useRef, useState } from "react";
++import type * as THREE from "three/webgpu";
++import { cameraTaken, orbitControls } from "../shared/engine/controls";
++import { Extents } from "../shared/engine/extents";
+ import { useSetting, useSettingsStore } from "../shared/engine/settings";
+-import { sound, useMusic } from "../shared/engine/sound";
+ import type { DayDefinition } from "../shared/engine/types";
+-import { Walk } from "../shared/engine/walk";
++import { Walk, walking } from "../shared/engine/walk";
+ import Coins from "./coins";
+ import { game } from "./game";
+-import { Hedge, hedgesUp, VIEW } from "./hedge";
++import { Hedge, VIEW } from "./hedge";
++import { Play } from "./play";
+ import { FOOTSTEPS, useAmbience } from "./sounds";
+ import { STYLES, type Style, useStyle } from "./styles";
+-import { Play } from "./play";
+-import { hedgeSolids, PERIOD } from "./walk";
+-import { STUDIES, type Study } from "./warp";
+-import { goTo } from "./view";
+-import type * as THREE from "three/webgpu";
++import { sharedAir, THICK } from "./hedge-look";
++import { INNER_STRETCH, readRing, reportRing, subscribeRing, TWIN, TWIST, TWIST_REACH, twinFrame } from "./twin";
++import { goTo, type StudyView } from "./view";
++import { hedgeSolids, innerRingSolids, innerTwistSolids, outerRingSolids, PERIOD } from "./walk";
++import { isDualStudy, STUDIES, type Study, warp } from "./warp";
++
++const gravityReading = (world: "twin" | "helix", gravity: number) => (force: number, grounded: boolean, inner: boolean, roll: number) => {
++  twinFrame.roll = roll;
++  reportRing({ world, ring: inner ? "inner" : "outer", force: Math.round(100 * force / gravity), grounded });
++};
+ 
+-// The sound of the world changing shape.
+-const SHIFT = "/assets/13-labyrinth/world-change.mp3";
+-// The bent worlds the maze moves between on its own, and how often.
+-const BENT: Study[] = ["ring", "fold", "twist"];
+-const BEND_EVERY = 13000;
++const TWIN_BAND = {
++  ...TWIN,
++  inner: innerRingSolids,
++  onGravity: gravityReading("twin", TWIN.gravity)
++};
++const helixView = (x: number, z: number): StudyView => ({
++  position: [(x < 0 ? -1 : 1) * 158, 81, z + 25],
++  target: [0, TWIST.gap / 2, z]
++});
++const HELIX_BAND = {
++  ...TWIST,
++  inner: innerTwistSolids,
++  onGravity: gravityReading("helix", TWIST.gravity),
++  flyView: helixView
++};
++
++const LEGACY_BOUNDS = { period: PERIOD, ceiling: 88 };
++const TWIN_BOUNDS = { period: TWIN.period, ceiling: 2 * TWIN.radius + 30, wrapX: false };
++const HELIX_BOUNDS = { period: TWIST.period, ceiling: 140, wrapX: false };
++const AUTO_STYLE_INTERVAL = 5_000;
++
++const easeWorldTransition = (progress: number) => progress * progress * (3 - 2 * progress);
++
++function useWorldTransition(requestedStudy: Study) {
++  const [study, setStudy] = useState(requestedStudy);
++  const progress = useRef(0);
++  const shade = useRef(0);
++  const coverNewFrame = useRef(false);
++  const reducedMotion = useRef(false);
++  const canvas = useThree((state) => state.gl.domElement);
++
++  useEffect(() => {
++    const media = window.matchMedia("(prefers-reduced-motion: reduce)");
++    const sync = () => { reducedMotion.current = media.matches; };
++    sync();
++    media.addEventListener("change", sync);
++    return () => {
++      media.removeEventListener("change", sync);
++      canvas.style.opacity = "";
++      warp.curvature.value = 1;
++    };
++  }, [canvas]);
++
++  useFrame((_, delta) => {
++    if (coverNewFrame.current) {
++      coverNewFrame.current = false;
++      return;
++    }
++    const changing = study !== requestedStudy;
++    const cover = changing && (isDualStudy(study) || isDualStudy(requestedStudy));
++    const duration = reducedMotion.current ? 0.15 : cover ? 0.55 : 0.65;
++    const step = Math.min(delta, 0.1) / duration;
++    const next = cover ? Math.min(1, progress.current + step) : Math.max(0, progress.current - step);
++    if (next !== progress.current) {
++      progress.current = next;
++      const eased = easeWorldTransition(next);
++      warp.curvature.value = reducedMotion.current ? 1 : 1 - 0.46 * eased;
++      // Let the bend read before the brief dark frame that covers the deck swap.
++      shade.current = easeWorldTransition(Math.max(0, (next - 0.32) / 0.68));
++      canvas.style.opacity = shade.current ? String(1 - shade.current) : "";
++    }
++    if (changing && (!cover || next === 1)) setStudy(requestedStudy);
++  }, -2);
++
++  useLayoutEffect(() => {
++    coverNewFrame.current = progress.current === 1;
++  }, [study]);
++
++  return { study, shade };
++}
+ 
+ function Scene() {
+-  useMusic("/codevember/music/the-ultimate-betrayal.mp3", 0.32);
+   const walk = useSetting<boolean>("walk");
+-  const study = useSetting<Study>("study");
+-  // As soon as the hedges have all risen, the flat maze folds up into walls all round, unless another world has
+-  // been chosen already.
++  const requestedStudy = useSetting<Study>("study");
++  const { study, shade } = useWorldTransition(requestedStudy);
++  const style = useSetting<Style>("style");
++  const playing = useSetting<boolean>("game");
+   const store = useSettingsStore();
+-  // For testing in development: put the eye somewhere from the console (in Fly).
++  const twin = study === "twin";
++  const helix = study === "helix";
++  const deck = twin ? TWIN : helix ? TWIST : undefined;
++  const band = twin ? TWIN_BAND : helix ? HELIX_BAND : undefined;
++  const stretch = twin ? INNER_STRETCH : 1;
+   const camera = useThree((state) => state.camera) as THREE.PerspectiveCamera;
++  const scene = useThree((state) => state.scene);
++  useAmbience(style);
++  const lastStudy = useRef(study);
++  const debug = useRef({ study, frames: 0 });
++
+   useEffect(() => {
+     if (process.env.NODE_ENV === "production") return;
+-    (globalThis as Record<string, unknown>).__view = (position: [number, number, number], target: [number, number, number]) => goTo(camera, { position, target });
++    const debug = globalThis as Record<string, unknown>;
++    debug.__view = (position: [number, number, number], target: [number, number, number]) => goTo(camera, { position, target });
++    debug.__labyrinthCamera = camera;
++    return () => { delete debug.__view; delete debug.__labyrinthCamera; delete debug.__labyrinthState; };
+   }, [camera]);
+-  const folded = useRef(false);
+-  // A sweep of sound with every change of world, and once at the start a second before the maze folds up.
+-  useEffect(() => sound.preload(SHIFT), []);
+-  const heard = useRef(study);
+-  const quietly = useRef(false);
+-  useEffect(() => {
+-    if (study === heard.current) return;
+-    heard.current = study;
+-    if (quietly.current) quietly.current = false;
+-    else sound.sample(SHIFT, 0.7);
+-  }, [study]);
+-  useFrame(() => {
+-    if (folded.current || hedgesUp.at === Infinity) return;
+-    folded.current = true;
+-    if (store.get("study") !== "flat") return;
+-    sound.sample(SHIFT, 0.7);
+-    window.setTimeout(() => {
+-      if (store.get("study") !== "flat") return;
+-      quietly.current = true;
+-      store.set("study", "fold");
+-    }, 1000);
+-  });
+-  // Then every thirteen seconds it bends into another of its shapes, ring, fold or twist, at random and never back to flat.
+-  // Any change, chosen or not, starts the thirteen seconds again, so a world picked by hand is held for a while too.
+-  const bentAt = useRef(0);
++  useLayoutEffect(() => {
++    const previous = camera.far;
++    camera.far = band ? 600 : previous;
++    camera.updateProjectionMatrix();
++    return () => { camera.far = previous; camera.updateProjectionMatrix(); };
++  }, [camera, band]);
+   useEffect(() => {
+-    bentAt.current = performance.now();
+-  }, [study]);
+-  useEffect(() => {
+-    const timer = window.setInterval(() => {
+-      if (hedgesUp.at === Infinity || performance.now() - bentAt.current < BEND_EVERY) return;
+-      const now = store.get("study");
+-      const next = BENT.filter((s) => s !== now);
+-      store.set("study", next[Math.floor(Math.random() * next.length)]);
+-    }, 500);
+-    return () => window.clearInterval(timer);
+-  }, [store]);
+-  const style = useSetting<Style>("style");
+-  useAmbience(style);
+-  // Game mode: coins all about the maze to collect, and the count and its milestones over the scene.
+-  const playing = useSetting<boolean>("game");
++    const controls = orbitControls.current;
++    if (!controls) return;
++    const previous = controls.maxDistance;
++    controls.maxDistance = 320;
++    return () => { controls.maxDistance = previous; };
++  }, []);
++  useLayoutEffect(() => {
++    if (!walk && helix && lastStudy.current !== "helix" && !cameraTaken.current) goTo(camera, helixView(camera.position.x, camera.position.z));
++    lastStudy.current = study;
++  }, [camera, study, helix, walk]);
++  useLayoutEffect(() => () => {
++    twinFrame.roll = 0;
++    reportRing(null);
++  }, [band, walk]);
+   useEffect(() => game.setOn(playing), [playing]);
+-  // The game is played on foot: turning it on walks you down into the maze, and taking off to fly ends it.
++  useEffect(() => () => game.setOn(false), []);
+   const was = useRef({ walk, playing });
+   useEffect(() => {
+     if (playing && !was.current.playing && !walk) store.set("walk", true);
+     else if (!walk && was.current.walk && playing) store.set("game", false);
+     was.current = { walk, playing };
+   }, [walk, playing, store]);
+-  useEffect(() => () => game.setOn(false), []);
++  useFrame(() => {
++    if (process.env.NODE_ENV === "production") return;
++    const last = debug.current;
++    last.frames = last.study === study ? last.frames + 1 : 1;
++    last.study = study;
++    const grounds: { width: number; length: number; y: number }[] = [];
++    scene.traverseVisible((object) => {
++      const mesh = object as THREE.Mesh<THREE.PlaneGeometry, THREE.Material>;
++      if (mesh.isMesh && mesh.material.name === "ground" && mesh.geometry.type === "PlaneGeometry") {
++        grounds.push({ width: mesh.geometry.parameters.width, length: mesh.geometry.parameters.height, y: mesh.parent?.position.y ?? 0 });
++      }
++    });
++    (globalThis as Record<string, unknown>).__labyrinthState = {
++      ...last, style, fog: sharedAir.current?.far.value, roll: twinFrame.roll,
++      columnsWidth: deck && 2 * deck.halfWidth, groundWidth: deck && 2 * deck.halfWidth + THICK,
++      period: deck?.period, reach: helix ? TWIST_REACH : undefined, grounds,
++      requestedStudy, transition: shade.current, curvature: warp.curvature.value, jet: walking.jet,
++      weights: [warp.twin.value, warp.ring.value, warp.fold.value, warp.twist.value, warp.helix.value]
++    };
++  });
++
+   return (
+     <>
++      <Walk on={walk} solids={band ? outerRingSolids : hedgeSolids} band={band} steps={FOOTSTEPS[style]} fov={85} jet />
++      <Extents centre={[0, 2, 0]} radius={60} floor={0} endless={twin ? TWIN_BOUNDS : helix ? HELIX_BOUNDS : LEGACY_BOUNDS} />
+       <Hedge study={study} />
+-      <Walk on={walk} solids={hedgeSolids} steps={FOOTSTEPS[style]} fov={85} />
+       <Styled />
+-      {/* Always there, hidden while not playing, so that starting a game builds nothing. */}
+-      <Coins playing={playing} />
++      <Coins key={deck ? study : "legacy"} playing={playing} band={deck} />
++      {deck && <group key={`${study}-inner`} position-y={deck.gap} scale-y={-1} scale-z={stretch}><Coins playing={playing} band={deck} stretch={stretch} inner /></group>}
+     </>
+   );
+ }
+ 
+-// After the hedge, so that its look goes on over the natural one.
+ function Styled() {
+   useStyle(useSetting<Style>("style"));
++  const autoStyle = useSetting<boolean>("autoStyle");
++  const store = useSettingsStore();
++
++  useEffect(() => {
++    if (!autoStyle) return;
++    let style = store.get("style");
++    let previous = readRing();
++
++    const advance = () => {
++      if (!store.get("autoStyle")) return;
++      const index = STYLES.findIndex((option) => option.value === style);
++      store.set("style", STYLES[(index + 1) % STYLES.length].value);
++    };
++    let timer = window.setTimeout(advance, AUTO_STYLE_INTERVAL);
++    const stopSettings = store.subscribe(() => {
++      const next = store.get("style");
++      if (next === style) return;
++      style = next;
++      window.clearTimeout(timer);
++      timer = window.setTimeout(advance, AUTO_STYLE_INTERVAL);
++    });
++    const stopGravity = subscribeRing(() => {
++      const next = readRing();
++      // Entering a world or starting to walk establishes a side without counting as a crossing.
++      const crossed = previous && next && previous.world === next.world && previous.ring !== next.ring;
++      previous = next;
++      if (crossed) advance();
++    });
++    return () => {
++      window.clearTimeout(timer);
++      stopSettings();
++      stopGravity();
++    };
++  }, [autoStyle, store]);
++
+   return null;
+ }
+ 
+ const labyrinth: DayDefinition = {
+   camera: { position: VIEW.position, target: VIEW.target, fov: VIEW.fov ?? 40 },
+   explore: true,
+-  // The maze repeats every period, so there is no edge to it: fly any way for as long as you like.
+-  extents: { centre: [0, 2, 0], radius: 60, floor: 0.6, endless: { period: PERIOD, ceiling: 60 } },
+-  // The low tier drops what grows on the hedges, so auto stops a step above it.
++  // Walk owns the view, including its roll; the shared hover uses fixed world-up.
++  hover: false,
+   autoFloor: "medium",
+-  // Every pixel carries leaves, gravel, mist and bounce light: drawn at one pixel per CSS pixel it holds 60 on a retina
+-  // screen, and the temporal filter keeps the edges clean.
+   maxDpr: 1,
+   passes: { bounce: true, halfBounce: true, haze: true, overlay: true, depthOfField: { range: 18, air: 0.5 } },
+-  // Black: the overlay pass clears to the background and is added over the frame, so any colour here would veil it.
+   look: { background: "#000000", gi: 1, ao: 1, exposure: 1, bloom: 0.2, bloomThreshold: 0.85, vignette: 0.5, grain: 0.015 },
+   settings: {
+-    // A visit starts on foot, playing, standing on top of a hedge.
+     walk: { type: "toggle", label: "Walk", value: true, sides: ["Fly", "Walk"] },
+-    // The world bent around the eye: up into a ring overhead, folded up into walls all round, or twisted over like a
+-    // ribbon.
+-    study: { type: "choice", label: "World", value: "flat", options: STUDIES },
+-    // The same maze drawn in another manner: nothing in it moves any differently.
++    study: { type: "choice", label: "World", value: "twin", options: STUDIES },
+     style: { type: "choice", label: "Style", value: "natural", options: STYLES },
++    autoStyle: { type: "toggle", label: "Auto style mode", value: false },
+     game: { type: "toggle", label: "Game mode", value: true }
+   },
+-  phonePills: ["walk", "study", "style", "game"],
++  phonePills: ["walk"],
+   Overlay: Play,
+-  hint: "You start on top of a hedge: drag to look around, WASD to walk and collect the coins, Space to jump; on a phone, hold still to walk. Fly to see it from above.",
+-  notes: "A hedge maze without end that never stops rebuilding itself.",
++  hint: "In Walk, click the scene for mouse look and press Esc to release. Tap Space or Jump to hop. In Twin Rings and Twin Helix, tap twice quickly to cross. Hold Shift with Space for jet jumps. Press F to hide or show the interface.",
++  hintControls: "",
++  notes: "Two hedge mazes face each other across a corridor. Gravity reverses at the midpoint.",
+   overview: [
+-    {
+-      title: "The maze",
+-      points: [
+-        "A perfect maze on a 40 by 40 torus tiles the ground; the camera wraps back one copy as it travels, so it never ends.",
+-        "It rewrites one loop at a time: removing a wall makes one loop, and restoring another wall on it keeps it perfect."
+-      ]
+-    },
+-    {
+-      title: "Hedges",
+-      points: [
+-        "Each wall is one instanced box with a TSL leaf material from noise; near hedges get cards of ivy, bramble and grass.",
+-        "Meshy rabbit cut from 30,524 to 300 triangles, colours baked in (4 kB); Meshy leaf cut to 24 triangles in six variants."
+-      ]
+-    },
+-    {
+-      title: "Bent worlds",
+-      points: [
+-        "Lighting, shadows and mist run on flat ground; only the last vertex step bends each point into ring, fold or twist.",
+-        "The bend changes at random every thirteen seconds, and motion vectors bend too so temporal anti-aliasing holds."
+-      ]
+-    },
+-    {
+-      title: "Light and play",
+-      points: [
+-        "Shadow maps, screen-space bounce light and occlusion, volumetric mist, depth of field and bloom.",
+-        "Walking collides with the hedges as they stand that frame; game mode lays coins on every path and hedge top."
+-      ]
+-    }
++    { title: "Twin Rings", points: ["Each ring has its own maze. The outer hedges grow inward, the inner hedges grow outward.", "Gravity is weakest between the rings and grows toward either deck. Double-press jump to cross from either ring."] },
++    { title: "Twin Helix", points: ["Two facing mazes wind around the same axis. Switch to Fly for an overview."] },
++    { title: "Jet", points: ["Hold Shift and press Space for a faster, higher jump. Keep Shift held and press Space twice within 280 ms to jet across Twin Rings or Twin Helix."] },
++    { title: "The maze", points: ["Each maze opens and closes walls on a loop, so every cell stays connected.", "Collect coins along the paths and on hedge tops."] }
+   ],
+   Scene
+ };
+diff --git a/13-labyrinth/labyrinth.css b/13-labyrinth/labyrinth.css
+new file mode 100644
+index 0000000000000000000000000000000000000000..66321803782933cabbdeb065a93b0a232d7c5dd1
+--- /dev/null
++++ b/13-labyrinth/labyrinth.css
+@@ -0,0 +1,17 @@
++.cv-project-title { text-wrap: balance; overflow-wrap: anywhere; }
++.cv-loader-word.cv-project-title { max-width: 16ch; font-size: clamp(28px, 9vw, 116px); text-align: center; }
++.cv-title:has(.cv-project-title) { max-width: min(720px, calc(100vw - 40px)); }
++.cv-title h1.cv-project-title { max-width: 100%; font-size: clamp(31px, 8vw, 94px); line-height: 0.93; }
++.cv-lab-gravity { position: absolute; top: 69px; left: 50%; translate: -50% 0; z-index: 5; display: grid; grid-template-columns: 40px 104px 40px; align-items: center; gap: 8px; border: 1px solid #ffffff38; border-radius: 8px; padding: 7px 9px; background: #0c1719d9; color: #e6e0ca; font-size: 11px; text-align: center; font-variant-numeric: tabular-nums; pointer-events: none; }
++.cv-lab-gravity-meter { display: grid; gap: 4px; }
++.cv-lab-gravity-track { position: relative; width: 104px; height: 3px; background: linear-gradient(90deg, #e7bb71, #667177 50%, #89c6d4); }
++.cv-lab-gravity-track::before { content: ""; position: absolute; height: 7px; left: 50%; top: -2px; border-left: 1px solid #fff; }
++.cv-lab-gravity-track i { position: absolute; left: var(--marker); top: 50%; translate: -50% -50%; width: 7px; height: 7px; border-radius: 50%; background: #fff; }
++.cv-lab-gravity[data-ring="outer"] .cv-lab-gravity-outer { color: #ffd78e; }
++.cv-lab-gravity[data-ring="inner"] .cv-lab-gravity-inner { color: #a6e0e8; }
++body:has(.cv-loader:not(.cv-loader-done), .cv-hud-hidden) > .cv-jump { visibility: hidden; }
++@media (max-width: 720px) {
++  .cv-lab-gravity { top: calc(max(16px, env(safe-area-inset-top)) + 94px); left: max(20px, env(safe-area-inset-left)); translate: none; grid-template-columns: 36px 92px 36px; gap: 6px; }
++  .cv-lab-gravity-track { width: 92px; }
++  body > .cv-jump { bottom: calc(144px + env(safe-area-inset-bottom)); width: 60px; height: 60px; }
++}
+diff --git a/13-labyrinth/play.tsx b/13-labyrinth/play.tsx
+index aaaca0f4b4f68fccf7624f51fd63ac4173cbda6e..922d9cd559157a84f3b0f8522233b39ad35aaab7 100644
+--- a/13-labyrinth/play.tsx
++++ b/13-labyrinth/play.tsx
+@@ -1,7 +1,8 @@
+ "use client";
+ 
+ import { AnimatePresence, motion, useAnimationControls } from "framer-motion";
+-import { useEffect, useMemo, useRef, useState } from "react";
++import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
++import { readRing, subscribeRing } from "./twin";
+ import { mulberry32 } from "../shared/engine/random";
+ import { BUNNY, useGame, type Catch, type Milestone } from "./game";
+ 
+@@ -10,17 +11,37 @@ import { BUNNY, useGame, type Catch, type Milestone } from "./game";
+ // from the side for every rabbit caught.
+ export function Play() {
+   const { on, coins, milestone, bunny } = useGame();
+-  if (!on) return null;
+   return (
+     <>
+-      <style>{CSS}</style>
+-      <Counter coins={coins} />
+-      <AnimatePresence>{milestone ? <Card key={milestone.at} milestone={milestone} /> : null}</AnimatePresence>
+-      <AnimatePresence>{bunny ? <Caught key={bunny.at} bunny={bunny} /> : null}</AnimatePresence>
++      <Gravity />
++      {on && <>
++        <style>{CSS}</style>
++        <Counter coins={coins} />
++        <AnimatePresence>{milestone ? <Card key={milestone.at} milestone={milestone} /> : null}</AnimatePresence>
++        <AnimatePresence>{bunny ? <Caught key={bunny.at} bunny={bunny} /> : null}</AnimatePresence>
++      </>}
+     </>
+   );
+ }
+ 
++const noReading = () => null;
++
++function Gravity() {
++  const reading = useSyncExternalStore(subscribeRing, readRing, noReading);
++  if (!reading) return null;
++  const { world, ring, force, grounded } = reading;
++  const percent = Math.abs(force);
++  const sides = world === "twin" ? ["Outer", "Inner"] : ["Side A", "Side B"];
++  const side = ring === "outer" ? sides[0] : sides[1];
++  return (
++    <div className="cv-lab-gravity" data-world={world} data-ring={ring} data-grounded={grounded} role="meter" aria-label={world === "twin" ? "Radial gravity (outer to inner)" : "Gravity between the two mazes"} aria-valuemin={-100} aria-valuemax={100} aria-valuenow={force} aria-valuetext={percent === 0 ? "Neutral" : `${percent}% toward ${side}`}>
++      <span className="cv-lab-gravity-outer">{sides[0]}</span>
++      <span className="cv-lab-gravity-meter"><span>{percent === 0 ? "Neutral" : `${percent}% gravity`}</span><span className="cv-lab-gravity-track" style={{ "--marker": `${50 + force / 2}%` } as CSSProperties}><i /></span></span>
++      <span className="cv-lab-gravity-inner">{sides[1]}</span>
++    </div>
++  );
++}
++
+ function Counter({ coins }: { coins: number }) {
+   const number = useAnimationControls();
+   const coin = useAnimationControls();
+diff --git a/13-labyrinth/styles.ts b/13-labyrinth/styles.ts
+index 43d6e5a4fbd70444ce83fec84d5296c5f611481c..31a140b996cf83e58f73ed4964480c709f152217 100644
+--- a/13-labyrinth/styles.ts
++++ b/13-labyrinth/styles.ts
+@@ -303,14 +303,20 @@ export function useStyle(style: Style) {
+   const twins = useMemo(() => new Map<THREE.Mesh, THREE.Mesh>(), []);
+ 
+   const show = useMemo(() => {
+-    const found: THREE.Mesh[] = [];
++    const found = new Set<THREE.Mesh>();
+     return (style: Style) => {
+       const tron = style === "tron";
+-      found.length = 0;
++      found.clear();
+       scene.traverse((object) => {
+         const material = (object as THREE.Mesh).material as THREE.NodeMaterial;
+-        if ((object as THREE.Mesh).isMesh && labyrinthMaterials.has(material)) found.push(object as THREE.Mesh);
++        if ((object as THREE.Mesh).isMesh && labyrinthMaterials.has(material)) found.add(object as THREE.Mesh);
+       });
++      // A world change can replace the ground's geometry in place. Keep the substitute on the same buffers as its source.
++      for (const [mesh, twin] of twins) {
++        if (found.has(mesh) && twin.parent === mesh.parent && twin.geometry === mesh.geometry && tronCopies.get(mesh.material as THREE.NodeMaterial) === twin.material) continue;
++        release(twin);
++        twins.delete(mesh);
++      }
+       for (const mesh of found) {
+         const material = mesh.material as THREE.NodeMaterial;
+         const kind = kindOf(material);
+@@ -331,12 +337,6 @@ export function useStyle(style: Style) {
+           mesh.visible = !tron;
+         }
+       }
+-      // Twins of meshes taken away go with them.
+-      for (const [mesh, twin] of twins) {
+-        if (mesh.parent && twin.parent === mesh.parent) continue;
+-        release(twin);
+-        twins.delete(mesh);
+-      }
+     };
+   }, [scene, twins]);
+ 
+@@ -355,7 +355,7 @@ export function useStyle(style: Style) {
+     steady.value = 1 / (1 + walking.amount * 1.2);
+     // Eased as the natural mist is, so both clear and close in together.
+     const eased = (amount: number) => 1 - (1 - amount) ** 4;
+-    thinned.value = 1 - Math.max(eased(warp.ring.value), eased(warp.fold.value), eased(warp.twist.value)) * 0.88;
++    thinned.value = 1 - Math.max(warp.twin.value, warp.helix.value, eased(warp.ring.value), eased(warp.fold.value), eased(warp.twist.value)) * 0.88;
+     if (sharedAir.current) farOut.value = sharedAir.current.far.value;
+     if (!TRACED.has(style) || !liveHeights.current) return;
+     const live = liveHeights.current;
+diff --git a/13-labyrinth/tech.ts b/13-labyrinth/tech.ts
+index 05ed6efd0ae0197750dcb76b570ddd1911488847..94fc10b98e749fe3b36c2ecc3e272f8477a02478 100644
+--- a/13-labyrinth/tech.ts
++++ b/13-labyrinth/tech.ts
+@@ -266,7 +266,7 @@ export function techMaterial(reach: { fly: number; walk: number; from?: number }
+   // Named for styles.ts, which shows what wears it only in the Tron maze. The mesh is hidden, never the material: the
+   // load's warm-up compiles hidden meshes, but passes over a material that is itself turned off.
+   material.name = "tech";
+-  const { world, own } = placement();
++  const { distance, own } = placement();
+   const rootLocal = attribute("aRoot", "vec3") as any;
+   const tech = attribute("aTech", "vec4") as any;
+   const group = attribute("aGroup", "vec2") as any;
+@@ -274,7 +274,7 @@ export function techMaterial(reach: { fly: number; walk: number; from?: number }
+   const seed = tech.y as any;
+   const along = tech.z as any;
+   const far = float(reach.fly).add(float(reach.walk - reach.fly).mul(walkAmount)) as any;
+-  const away = length(world(rootLocal).sub(cameraPosition)) as any;
++  const away = distance(rootLocal);
+   const near = (reach.from ? smoothstep(far, far.mul(0.72), away).mul(smoothstep(reach.from * 0.72, reach.from, away)) : smoothstep(far, far.mul(0.72), away)) as any;
+   const shown = select(fract(own.x.add(group.x.mul(0.6180339))).lessThan(group.y), float(1), float(0)) as any;
+   shape(material, positionGeometry.sub(rootLocal).mul(near.mul(shown)).add(rootLocal));
+diff --git a/13-labyrinth/twin.ts b/13-labyrinth/twin.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9db8a33de3eba18fe8bcfc2af59fead87750373
+--- /dev/null
++++ b/13-labyrinth/twin.ts
+@@ -0,0 +1,59 @@
++import type { WalkBand } from "../shared/engine/walk-band";
++import { CELL, MAZE_PERIOD } from "./hedge-maze";
++
++export const TWIN_COLUMNS = 18;
++export const RING_PERIOD = 8 * MAZE_PERIOD;
++export const RING_RADIUS = RING_PERIOD / (2 * Math.PI);
++
++export const TWIN: WalkBand = {
++  gap: RING_RADIUS / 2,
++  halfWidth: TWIN_COLUMNS * CELL,
++  radius: RING_RADIUS,
++  period: RING_PERIOD,
++  gravity: 12,
++  launch: 8.4,
++  transferLaunch: 23.5
++};
++
++// Both decks keep the original cell size along their own circumference.
++export const INNER_STRETCH = TWIN.radius / (TWIN.radius - TWIN.gap);
++
++// Each full turn covers two copies of the maze so its walls and materials repeat at the wrap.
++const TWIST_PERIOD = 2 * MAZE_PERIOD;
++export const TWIST_REACH = TWIST_PERIOD;
++export const TWIST = {
++  gap: 32,
++  halfWidth: TWIN.halfWidth,
++  radius: TWIST_PERIOD / (2 * Math.PI),
++  period: TWIST_PERIOD,
++  twistRate: 2 * Math.PI / TWIST_PERIOD,
++  gravity: TWIN.gravity,
++  launch: TWIN.launch,
++  transferLaunch: 16.5
++} satisfies WalkBand;
++
++export function inTwinColumn(column: number) {
++  return column >= -TWIN_COLUMNS && column < TWIN_COLUMNS;
++}
++
++// The lower-x rail is stored as the east wall of the adjacent, otherwise undrawn column.
++export function twinBorder(column: number) {
++  return column === -TWIN_COLUMNS - 1;
++}
++
++export const twinFrame = { roll: 0 };
++
++export type RingReading = { world: "twin" | "helix"; ring: "outer" | "inner"; force: number; grounded: boolean };
++let reading: RingReading | null = null;
++const listeners = new Set<() => void>();
++
++export function readRing() { return reading; }
++export function subscribeRing(listener: () => void) {
++  listeners.add(listener);
++  return () => { listeners.delete(listener); };
++}
++export function reportRing(next: RingReading | null) {
++  if (next === reading || (next && reading && next.world === reading.world && next.ring === reading.ring && next.force === reading.force && next.grounded === reading.grounded)) return;
++  reading = next;
++  for (const listener of listeners) listener();
++}
+diff --git a/13-labyrinth/walk.ts b/13-labyrinth/walk.ts
+index 6b16d8e12b749397e99f44aa2ea9709d17787c19..0c9edc04e0491efacf10ae29ffd7a8ba920a38bf 100644
+--- a/13-labyrinth/walk.ts
++++ b/13-labyrinth/walk.ts
+@@ -1,35 +1,46 @@
+ import type { Solids } from "../shared/engine/walk";
+-import { liveHeights, SINK, SIZE } from "./hedge";
+-import { CELL, HEIGHT, tallness, THICK, WALL_LENGTH } from "./hedge-look";
+-
+-// One maze period across the ground: the world looks the same moved by this much either way.
+-export const PERIOD = SIZE * CELL;
++import { innerHeights, liveHeights, SINK } from "./hedge";
++import { HEIGHT, tallness, THICK, WALL_LENGTH } from "./hedge-look";
++import { CELL, MAZE_PERIOD, MAZE_SIZE as SIZE } from "./hedge-maze";
++import { INNER_STRETCH, inTwinColumn, TWIN_COLUMNS, twinBorder } from "./twin";
+ 
++export const PERIOD = MAZE_PERIOD;
+ const slotOf = (cell: number) => ((cell % SIZE) + SIZE) % SIZE;
+ const topOf = (h: number, x: number, z: number) => HEIGHT * tallness(x, z) - (1 - h) * SINK;
+ 
+-// The hedges as boxes for walking into, as they stand this frame: each cell's east and south walls, and the post at its
+-// south-east corner, as tall as the tallest wall that meets it.
+-export const hedgeSolids: Solids = (x, z, reach, add) => {
+-  const heights = liveHeights.current;
+-  if (!heights) return;
+-  const half = THICK / 2;
+-  const along = WALL_LENGTH / 2;
+-  for (let wj = Math.floor((z - reach) / CELL) - 1; wj <= Math.floor((z + reach) / CELL); wj++) {
+-    for (let wi = Math.floor((x - reach) / CELL) - 1; wi <= Math.floor((x + reach) / CELL); wi++) {
+-      const i = slotOf(wi);
+-      const j = slotOf(wj);
+-      const cell = j * SIZE + i;
+-      const east = heights[cell * 2];
+-      const south = heights[cell * 2 + 1];
+-      const ex = (wi + 1) * CELL;
+-      const ez = (wj + 0.5) * CELL;
+-      if (east > 0.002) add(ex - half, ez - along, ex + half, ez + along, topOf(east, ex, ez));
+-      const sx = (wi + 0.5) * CELL;
+-      const sz = (wj + 1) * CELL;
+-      if (south > 0.002) add(sx - along, sz - half, sx + along, sz + half, topOf(south, sx, sz));
+-      const post = Math.max(east, south, heights[(j * SIZE + slotOf(wi + 1)) * 2 + 1], heights[(slotOf(wj + 1) * SIZE + i) * 2]);
+-      if (post > 0.002) add(ex - half, sz - half, ex + half, sz + half, topOf(post, ex, sz));
++// Each deck hands the walker boxes in its own coordinates: east and south walls and their corner post.
++function solidsOf(layer: { current: Float32Array | null }, strip = false, stretch = 1): Solids {
++  return (x, chartZ, reach, emit) => {
++    const z = chartZ / stretch;
++    const add: Parameters<Solids>[3] = (minX, minZ, maxX, maxZ, top) => emit(minX, minZ * stretch, maxX, maxZ * stretch, top);
++    const heights = layer.current;
++    if (!heights) return;
++    const half = THICK / 2;
++    const along = WALL_LENGTH / 2;
++    for (let wj = Math.floor((z - reach / stretch) / CELL) - 1; wj <= Math.floor((z + reach / stretch) / CELL); wj++) {
++      for (let wi = Math.floor((x - reach) / CELL) - 1; wi <= Math.floor((x + reach) / CELL); wi++) {
++        const border = strip && twinBorder(wi);
++        if (strip && !border && !inTwinColumn(wi)) continue;
++        const i = slotOf(wi);
++        const j = slotOf(wj);
++        const cell = j * SIZE + i;
++        const east = heights[cell * 2];
++        const south = border ? 0 : heights[cell * 2 + 1];
++        const ex = (wi + 1) * CELL;
++        const ez = (wj + 0.5) * CELL;
++        if (east > 0.002) add(ex - half, ez - along, ex + half, ez + along, topOf(east, ex, ez));
++        const sx = (wi + 0.5) * CELL;
++        const sz = (wj + 1) * CELL;
++        if (south > 0.002) add(sx - along, sz - half, sx + along, sz + half, topOf(south, sx, sz));
++        const adjacentSouth = strip && wi === TWIN_COLUMNS - 1 ? 0 : heights[(j * SIZE + slotOf(wi + 1)) * 2 + 1];
++        const post = Math.max(east, south, adjacentSouth, heights[(slotOf(wj + 1) * SIZE + i) * 2]);
++        if (post > 0.002) add(ex - half, sz - half, ex + half, sz + half, topOf(post, ex, sz));
++      }
+     }
+-  }
+-};
++  };
++}
++
++export const hedgeSolids = solidsOf(liveHeights);
++export const outerRingSolids = solidsOf(liveHeights, true);
++export const innerRingSolids = solidsOf(innerHeights, true, INNER_STRETCH);
++export const innerTwistSolids = solidsOf(innerHeights, true);
+diff --git a/13-labyrinth/warp.ts b/13-labyrinth/warp.ts
+index b385b5c0c0a7901bd0de5426e7fff00b7fac164c..4cd5ca12d69d4de27c7508523535925021efe7e2 100644
+--- a/13-labyrinth/warp.ts
++++ b/13-labyrinth/warp.ts
+@@ -24,23 +24,27 @@ import {
+   velocity
+ } from "three/tsl";
+ 
++import { RING_RADIUS, TWIN, TWIST, TWIST_REACH } from "./twin";
++
+ /* eslint-disable @typescript-eslint/no-explicit-any -- TSL's node types do not model every operator. */
+ 
+ // The world bent out of true around the eye. Every surface is lit, shadowed and misted where it really lies, on flat
+ // ground, and only drawn somewhere else: each point is carried, relative to the eye, to where the bent world puts it, at
+ // the last step before the screen. So the bend goes wherever the camera goes, flying or walking, without end, and the
+ // shadow pass, which draws with a material of its own, keeps to the flat world its shadows are looked up in.
+-export type Study = "flat" | "ring" | "fold" | "twist";
++export type Study = "twin" | "flat" | "ring" | "fold" | "twist" | "helix";
++export const isDualStudy = (study: Study) => study === "twin" || study === "helix";
+ export const STUDIES: { value: Study; label: string }[] = [
++  { value: "twin", label: "Twin Rings" },
+   { value: "flat", label: "Flat" },
+   { value: "ring", label: "Ring" },
+   { value: "fold", label: "Fold" },
+-  { value: "twist", label: "Twist" }
++  { value: "twist", label: "Twist" },
++  { value: "helix", label: "Twin Helix" }
+ ];
+ 
+ // Ring: the maze runs round the inside of a hoop, eight copies of it round, so where the two ends meet overhead the maze
+ // carries straight on. It is a band, open to the sky on either side.
+-const RING_RADIUS = (8 * 108) / (2 * Math.PI);
+ const RING_HALF_WIDTH = 34;
+ // Fold: all round, past a rounded square about the eye, the maze turns up a hinge into walls that meet at the corners,
+ // and at their tops turns again into a lip reaching in overhead, leaving the sky open in the middle.
+@@ -49,29 +53,35 @@ const FOLD_HINGE = 8;
+ const FOLD_WALL = 20;
+ const FOLD_LIP = 12;
+ const FOLD_END = FOLD_AT + Math.PI * FOLD_HINGE + FOLD_WALL + FOLD_LIP;
+-// Twist: the maze turns over about the line of sight, half a turn every this many metres north or south, a ribbon.
+-const TWIST_HALF_TURN = 70;
+-const TWIST_HALF_WIDTH = 40;
+-const TWIST_REACH = 160;
+-
++// Original Twist turns the single maze around the line of sight.
++const ORIGINAL_TWIST_HALF_TURN = 70;
++const ORIGINAL_TWIST_HALF_WIDTH = 40;
++const ORIGINAL_TWIST_REACH = 160;
+ // How far each study has come in, 0 to 1, and where the eye is, both now and a frame ago for the motion vectors.
+ export const warp = {
++  twin: uniform(0),
+   ring: uniform(0),
+   fold: uniform(0),
+   twist: uniform(0),
++  helix: uniform(0),
++  curvature: uniform(1),
++  beforeCurvature: uniform(1),
+   viewer: uniform(new THREE.Vector3()),
+   before: uniform(new THREE.Vector3())
+ };
+-const studyIn: Record<Exclude<Study, "flat">, number> = { ring: 0, fold: 0, twist: 0 };
++const studyIn = { ring: 0, fold: 0, twist: 0 };
+ 
+ // Eases each study in or out, slowly enough to watch the world bend.
+ // How long one world takes to bend into another.
+ const BEND_SECONDS = 4.5;
+ export function stepStudies(study: Study, delta: number) {
++  warp.twin.value = study === "twin" ? 1 : 0;
++  warp.helix.value = study === "helix" ? 1 : 0;
++  const dual = isDualStudy(study);
+   for (const key of Object.keys(studyIn) as (keyof typeof studyIn)[]) {
+     const to = key === study ? 1 : 0;
+     const now = studyIn[key];
+-    studyIn[key] = now + Math.sign(to - now) * Math.min(Math.abs(to - now), delta / BEND_SECONDS);
++    studyIn[key] = dual ? 0 : now + Math.sign(to - now) * Math.min(Math.abs(to - now), delta / BEND_SECONDS);
+     const t = studyIn[key];
+     warp[key].value = t * t * t * (t * (t * 6 - 15) + 10);
+   }
+@@ -80,6 +90,7 @@ export function stepStudies(study: Study, delta: number) {
+ // The eye is read as each frame is drawn from it, after the camera has moved, and not when the sun draws its shadows.
+ let eye: THREE.Camera | null = null;
+ let frameSeen = -1;
++let lastCurvature = 1;
+ export function trackViewer(camera: THREE.Camera) {
+   eye = camera;
+ }
+@@ -88,6 +99,8 @@ warp.viewer.onRenderUpdate((frame: any) => {
+   if (frame.frameId !== frameSeen) {
+     frameSeen = frame.frameId;
+     warp.before.value.copy(warp.viewer.value);
++    warp.beforeCurvature.value = lastCurvature;
++    lastCurvature = warp.curvature.value;
+   }
+   warp.viewer.value.setFromMatrixPosition(eye.matrixWorld);
+ });
+@@ -95,21 +108,46 @@ warp.viewer.onRenderUpdate((frame: any) => {
+ // How far out a study reaches as it comes in: from far off down to its own size, at `power` of how far in it is.
+ const reachOf = (amount: any, size: number, power: number): any => float(size).div(pow(amount.max(1e-3), power));
+ 
++// The paired ribbons rotate about the centre of the corridor. At the viewer's z their chart is upright.
++function helixPosition(input: any, viewer: any, curvature: any) {
++  const middle = TWIST.gap / 2;
++  const alpha = input.z.sub(viewer.z).mul(TWIST.twistRate).mul(curvature);
++  const x = input.x;
++  const y = input.y.sub(middle);
++  return vec3(x.mul(cos(alpha)).sub(y.mul(sin(alpha))), x.mul(sin(alpha)).add(y.mul(cos(alpha))).add(middle), input.z);
++}
++
++// The camera sits in the tangent chart at its own z. Both decks share the same angle, not the same arc length.
++function twinPosition(input: any, viewer: any, curvature: any) {
++  const angle = input.z.sub(viewer.z).mul(2 * Math.PI / TWIN.period).mul(curvature);
++  const radius = float(TWIN.radius).div(curvature);
++  const radial = radius.sub(input.y);
++  return vec3(input.x, radius.sub(radial.mul(cos(angle))), viewer.z.add(radial.mul(sin(angle))));
++}
++
++// Used for both geometry and the distance at which its decorations give way to simpler meshes.
++export function pairedPosition(input: any, viewer: any, curvature: any) {
++  return select(warp.helix.greaterThan(0.5), helixPosition(input, viewer, curvature), twinPosition(input, viewer, curvature));
++}
++
+ // Where a point on the flat world is drawn, seen from `v`.
+-const bent = (input: any, v: any): any => {
++const bent = (input: any, v: any, curvature: any): any => {
+   let p = input;
++  const ringAmount = warp.ring.mul(curvature);
++  const foldAmount = warp.fold.mul(curvature);
++  const twistAmount = warp.twist.mul(curvature);
+   // Fold: outward from the eye, by a measure whose level lines are rounded squares, the ground is a line that turns up
+   // through a quarter circle, runs straight up, and turns over again. `s` is how far out along it a point lies, and `p.y`
+   // how far it stands off it. Each rounded square is drawn smaller or larger as the line carries it in or out, so the
+   // four walls meet round the corners.
+   // Where each study ends, the world is gathered in to its edge and what stands on it sinks into the ground over the last
+   // few metres, rather than being cut off, so that an edge comes in smoothly from far off as its study does.
+-  const sides = min(reachOf(warp.ring, RING_HALF_WIDTH, 2), reachOf(warp.twist, TWIST_HALF_WIDTH, 2)) as any;
++  const sides = min(reachOf(ringAmount, RING_HALF_WIDTH, 2), reachOf(twistAmount, ORIGINAL_TWIST_HALF_WIDTH, 2)) as any;
+   // Never past the maze drawn, 450 metres either way.
+-  const ends = min(min(reachOf(warp.ring, Math.PI * RING_RADIUS, 1), reachOf(warp.twist, TWIST_REACH, 1)), 440) as any;
++  const ends = min(min(reachOf(ringAmount, Math.PI * RING_RADIUS, 1), reachOf(twistAmount, ORIGINAL_TWIST_REACH, 1)), 440) as any;
+   const ex = clamp(p.x.sub(v.x), sides.negate(), sides) as any;
+   const ez = clamp(p.z.sub(v.z), ends.negate(), ends) as any;
+-  const round = reachOf(warp.fold, FOLD_END, 1) as any;
++  const round = reachOf(foldAmount, FOLD_END, 1) as any;
+   const far = max(max(abs(ex), abs(ez)), 1e-4) as any;
+   const level = far.mul(pow(pow(abs(ex).div(far), 4).add(pow(abs(ez).div(far), 4)), 0.25)) as any;
+   const inward = min(round.div(level), 1) as any;
+@@ -123,7 +161,7 @@ const bent = (input: any, v: any): any => {
+   const ux = dx.div(most) as any;
+   const uz = dz.div(most) as any;
+   const s = most.mul(pow(ux.mul(ux).mul(ux.mul(ux)).add(uz.mul(uz).mul(uz.mul(uz))), 0.25)) as any;
+-  const turn = warp.fold.mul(Math.PI / 2) as any;
++  const turn = foldAmount.mul(Math.PI / 2) as any;
+   const r = float(FOLD_HINGE);
+   const flat = min(s, float(FOLD_AT)) as any;
+   const first = clamp(s.sub(FOLD_AT), 0, r.mul(turn)).div(r) as any;
+@@ -141,34 +179,35 @@ const bent = (input: any, v: any): any => {
+   const out = normalize(vec2(ux.mul(ux).mul(ux), uz.mul(uz).mul(uz)).add(vec2(1e-6, 0))) as any;
+   const scale = along.div(max(s, 1e-4)) as any;
+   const lean = p.y.mul(sin(angle)) as any;
+-  let q: any = vec3(v.x.add(dx.mul(scale)).sub(out.x.mul(lean)), rise.add(p.y.mul(cos(angle))), v.z.add(dz.mul(scale)).sub(out.y.mul(lean)));
++  const q: any = vec3(v.x.add(dx.mul(scale)).sub(out.x.mul(lean)), rise.add(p.y.mul(cos(angle))), v.z.add(dz.mul(scale)).sub(out.y.mul(lean)));
+ 
+   // Ring: the ground wrapped round a hoop whose axis runs east to west, high over the eye.
+   // Over short arcs sine is worked out from its series, as the GPU's own is too rough there to divide by the angle.
+   const ahead = q.z.sub(v.z) as any;
+-  const theta = ahead.mul(warp.ring.div(RING_RADIUS)) as any;
++  const theta = ahead.mul(ringAmount.div(RING_RADIUS)) as any;
+   const small = abs(theta).lessThan(0.02) as any;
+   const t2 = theta.mul(theta) as any;
+   const sinc = select(small, float(1).sub(t2.div(6)), sin(theta).div(theta)) as any;
+   const versinc = select(small, float(0.5).sub(t2.div(24)), float(1).sub(cos(theta)).div(t2)) as any;
+-  q = vec3(q.x, q.y.mul(cos(theta)).add(ahead.mul(theta).mul(versinc)), v.z.add(ahead.mul(sinc)).sub(q.y.mul(sin(theta))));
++  const hoop = vec3(q.x, q.y.mul(cos(theta)).add(ahead.mul(theta).mul(versinc)), v.z.add(ahead.mul(sinc)).sub(q.y.mul(sin(theta))));
++
++  const roll = hoop.z.sub(v.z).mul(twistAmount.mul(Math.PI / ORIGINAL_TWIST_HALF_TURN));
++  const side = hoop.x.sub(v.x);
++  const height = hoop.y.sub(v.y);
++  const legacy = vec3(v.x.add(side.mul(cos(roll))).sub(height.mul(sin(roll))), v.y.add(side.mul(sin(roll))).add(height.mul(cos(roll))), hoop.z);
+ 
+-  // Twist: turned about the line north through the eye, further the further off.
+-  const alpha = q.z.sub(v.z).mul(warp.twist.mul(Math.PI / TWIST_HALF_TURN)) as any;
+-  const tx = q.x.sub(v.x) as any;
+-  const ty = q.y.sub(v.y) as any;
+-  return vec3(v.x.add(tx.mul(cos(alpha))).sub(ty.mul(sin(alpha))), v.y.add(tx.mul(sin(alpha))).add(ty.mul(cos(alpha))), q.z);
++  return select(warp.twin.add(warp.helix).greaterThan(0.5), pairedPosition(input, v, curvature), legacy);
+ };
+ 
+ // Where a surface is drawn, for the mist, which lies in the air between the eye and what it sees.
+-export const drawn = varying(bent(positionWorld, warp.viewer), "vDrawn") as any;
++export const drawn = varying(bent(positionWorld, warp.viewer, warp.curvature), "vDrawn") as any;
+ 
+ // Every labyrinth material but the sky's is drawn through the bend, from `made`, all the time: flat, it carries every
+ // point to where it already is, so that a study comes in or goes out with no shader built anew.
+ const bending = new WeakSet<THREE.NodeMaterial>();
+ export function bend(material: THREE.NodeMaterial) {
+   bending.add(material);
+-  (material as any).setupModelViewProjection = () => cameraProjectionMatrix.mul(cameraViewMatrix).mul(vec4(bent(modelWorldMatrix.mul(positionLocal).xyz, warp.viewer), 1));
++  (material as any).setupModelViewProjection = () => cameraProjectionMatrix.mul(cameraViewMatrix).mul(vec4(bent(modelWorldMatrix.mul(positionLocal).xyz, warp.viewer, warp.curvature), 1));
+ }
+ // Whether a material is drawn through the bend, for a copy made of it (styles.ts) to be drawn through it as well.
+ export const bends = (material: THREE.NodeMaterial) => bending.has(material);
+@@ -180,8 +219,8 @@ if (!motion.__bent) {
+   const setup = motion.setup;
+   motion.setup = function (this: any, builder: any) {
+     if (!bending.has(builder.material)) return setup.call(this, builder);
+-    const now = varying(this.currentProjectionMatrix.mul(cameraViewMatrix).mul(vec4(bent(positionWorld, warp.viewer), 1)), "vNow") as any;
+-    const then = varying(this.previousProjectionMatrix.mul(this.previousCameraViewMatrix).mul(vec4(bent(positionWorld, warp.before), 1)), "vThen") as any;
++    const now = varying(this.currentProjectionMatrix.mul(cameraViewMatrix).mul(vec4(bent(positionWorld, warp.viewer, warp.curvature), 1)), "vNow") as any;
++    const then = varying(this.previousProjectionMatrix.mul(this.previousCameraViewMatrix).mul(vec4(bent(positionWorld, warp.before, warp.beforeCurvature), 1)), "vThen") as any;
+     return now.xy.div(now.w).sub(then.xy.div(then.w));
+   };
+ }
+@@ -202,27 +241,33 @@ if (!builder.__bent) {
+ // The stretch of maze beyond the usual reach that the bent world brings into view, as metres east-west either side of
+ // the eye and north and south of it, or null when nothing is bent that far.
+ export function farReach() {
++  if (warp.twin.value) return { side: 2 * TWIN.halfWidth, north: TWIN.period / 2, south: TWIN.period / 2 };
++  if (warp.helix.value) return { side: 2 * TWIST.halfWidth, north: TWIST_REACH, south: TWIST_REACH };
+   let side = 0;
+   let north = 0;
+   let south = 0;
+   const on = (w: number) => w > 0.002;
+-  if (on(warp.ring.value)) {
+-    const half = Math.min(RING_HALF_WIDTH / warp.ring.value ** 2, 140);
+-    const round = Math.min((Math.PI * RING_RADIUS) / warp.ring.value, 450);
++  const curvature = warp.curvature.value;
++  const ring = warp.ring.value * curvature;
++  const fold = warp.fold.value * curvature;
++  const twist = warp.twist.value * curvature;
++  if (on(ring)) {
++    const half = Math.min(RING_HALF_WIDTH / ring ** 2, 140);
++    const round = Math.min((Math.PI * RING_RADIUS) / ring, 450);
+     side = Math.max(side, half);
+     north = Math.max(north, round);
+     south = Math.max(south, round);
+   }
+-  if (on(warp.fold.value)) {
+-    const out = Math.min(FOLD_END / warp.fold.value, 150);
++  if (on(fold)) {
++    const out = Math.min(FOLD_END / fold, 150);
+     side = Math.max(side, out);
+     north = Math.max(north, out);
+     south = Math.max(south, out);
+   }
+-  if (on(warp.twist.value)) {
+-    side = Math.max(side, Math.min(TWIST_HALF_WIDTH / warp.twist.value ** 2, 140));
+-    north = Math.max(north, TWIST_REACH);
+-    south = Math.max(south, TWIST_REACH);
++  if (on(twist)) {
++    side = Math.max(side, Math.min(ORIGINAL_TWIST_HALF_WIDTH / twist ** 2, 140));
++    north = Math.max(north, ORIGINAL_TWIST_REACH);
++    south = Math.max(south, ORIGINAL_TWIST_REACH);
+   }
+   return side ? { side, north, south } : null;
+ }
+diff --git a/scripts/test-twin.mjs b/scripts/test-twin.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d7484bdfb4b55bea4a371d9e5fdd9e85e5e3674
+--- /dev/null
++++ b/scripts/test-twin.mjs
+@@ -0,0 +1,196 @@
++import assert from 'node:assert/strict';
++import { registerHooks } from 'node:module';
++import test from 'node:test';
++import ts from 'typescript';
++
++// Match the app's extensionless TypeScript imports without starting Next.js.
++registerHooks({
++  resolve(specifier, context, next) {
++    if (context.parentURL?.endsWith('.ts') && specifier.startsWith('.') && !specifier.endsWith('.ts')) {
++      return next(`${specifier}.ts`, context);
++    }
++    return next(specifier, context);
++  },
++  load(url, context, next) {
++    if (!url.endsWith('.ts')) return next(url, context);
++    const { source } = next(url, { ...context, format: 'module' });
++    return {
++      format: 'module',
++      source: ts.transpileModule(String(source), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText
++    };
++  }
++});
++
++const { CELL, MAZE_PERIOD, Maze } = await import('../13-labyrinth/hedge-maze.ts');
++const { INNER_STRETCH, RING_RADIUS, TWIN, TWIN_COLUMNS, TWIST, TWIST_REACH, inTwinColumn, twinBorder } = await import('../13-labyrinth/twin.ts');
++const { DOUBLE_JUMP_MS, bandGravity, bandJetLaunch, bandRoll, jumpKind, stepBand } = await import('../shared/engine/walk-band.ts');
++
++const size = 40;
++const inStrip = i => i < TWIN_COLUMNS || i >= size - TWIN_COLUMNS;
++function assertPerfect(maze, strip) {
++  const seen = new Set([0]);
++  const queue = [0];
++  let passages = 0;
++  for (const cell of queue) {
++    for (let way = 0; way < 4; way++) {
++      const next = maze.neighbour(cell, way);
++      if (next < 0 || maze.up[maze.wall(cell, way)]) continue;
++      if (strip) assert(inStrip(next % size));
++      passages++;
++      if (!seen.has(next)) { seen.add(next); queue.push(next); }
++    }
++  }
++  assert.equal(seen.size, size * (strip ? 2 * TWIN_COLUMNS : size));
++  assert.equal(passages / 2, seen.size - 1);
++}
++
++test('both ring mazes and the original torus remain perfect after wall swaps', () => {
++  const outer = new Maze(size, 1313, TWIN_COLUMNS);
++  const inner = new Maze(size, 8341, TWIN_COLUMNS);
++  assert.notDeepEqual(outer.up, inner.up);
++  for (const [maze, strip] of [[outer, true], [inner, true], [new Maze(size, 1313), false]]) {
++    assertPerfect(maze, strip);
++    let changed = 0;
++    for (let i = 0; i < 120; i++) {
++      if (!maze.change(i % size * size, 6, (i + 1) * 8)) continue;
++      assertPerfect(maze, strip);
++      changed++;
++    }
++    assert(changed >= 30);
++    if (strip) for (let j = 0; j < size; j++) {
++      assert.equal(maze.up[(j * size + TWIN_COLUMNS - 1) * 2], 1);
++      assert.equal(maze.up[(j * size + size - TWIN_COLUMNS - 1) * 2], 1);
++    }
++  }
++});
++
++test('gravity reverses at the midpoint and strengthens symmetrically', () => {
++  const { gap, gravity } = TWIN;
++  const acceleration = y => bandGravity(y, gap, gravity);
++  assert.equal(acceleration(gap / 2), 0);
++  assert.equal(acceleration(0), -gravity);
++  assert.equal(acceleration(gap), gravity);
++  assert.equal(bandRoll(0, gap), 0);
++  assert.equal(bandRoll(gap, gap), Math.PI);
++  let previous = 0;
++  for (let n = 1; n <= 20; n++) {
++    const d = gap * n / 40;
++    const current = acceleration(gap / 2 + d);
++    assert(current > previous);
++    assert(Math.abs(current + acceleration(gap / 2 - d)) < 1e-12);
++    previous = current;
++  }
++});
++
++test('ring spacing preserves the original outer radius and inner path scale', () => {
++  assert.equal(TWIN.radius, RING_RADIUS);
++  assert.equal(TWIN.gap, RING_RADIUS / 2);
++  assert(Math.abs(TWIN.period / INNER_STRETCH - 2 * Math.PI * (TWIN.radius - TWIN.gap)) < 1e-9);
++});
++
++test('both curved worlds use a 36-cell strip and seal the same two edges', () => {
++  assert.equal(2 * TWIN_COLUMNS, 36);
++  assert.equal(2 * TWIN.halfWidth, 36 * CELL);
++  assert.equal(TWIST.halfWidth, TWIN.halfWidth);
++  assert(!inTwinColumn(-TWIN_COLUMNS - 1));
++  assert(inTwinColumn(-TWIN_COLUMNS));
++  assert(inTwinColumn(TWIN_COLUMNS - 1));
++  assert(!inTwinColumn(TWIN_COLUMNS));
++  assert(twinBorder(-TWIN_COLUMNS - 1));
++});
++
++test('both sides of the double helix complete a turn at the same seam as the maze', () => {
++  assert.equal(TWIST.period % MAZE_PERIOD, 0);
++  assert.equal(TWIST.period, TWIST_REACH);
++  assert(Math.abs(TWIST.twistRate * TWIST.period - 2 * Math.PI) < 1e-12);
++  for (const seed of [1313, 8341]) {
++    const maze = new Maze(size, seed, TWIN_COLUMNS);
++    for (let column = -TWIN_COLUMNS; column < TWIN_COLUMNS; column++) {
++      const slot = (column + size) % size;
++      const end = (size - 1) * size + slot;
++      assert.equal(maze.neighbour(end, 1), slot);
++      assert.equal(maze.wall(end, 1), maze.wall(slot, 3));
++    }
++  }
++});
++
++test('only a second press within the double-press window requests a transfer', () => {
++  assert.equal(jumpKind(-Infinity, 1000), 'normal');
++  assert.equal(jumpKind(1000, 1000 + DOUBLE_JUMP_MS), 'transfer');
++  assert.equal(jumpKind(1000, 1001 + DOUBLE_JUMP_MS), 'normal');
++});
++
++test('jet transfers require two Shift jumps inside the same window', () => {
++  assert.equal(jumpKind(-Infinity, 1000, false, true), 'jet');
++  assert.equal(jumpKind(1000, 1000 + DOUBLE_JUMP_MS, true, true), 'jet-transfer');
++  assert.equal(jumpKind(1000, 1001 + DOUBLE_JUMP_MS, true, true), 'jet');
++  assert.equal(jumpKind(1000, 1050, false, true), 'jet');
++  assert.equal(jumpKind(1000, 1050, true, false), 'normal');
++});
++
++for (const [name, band] of [['Twin Rings', TWIN], ['Twin Helix', TWIST]]) test(`${name} single hops stay on their deck and boosted jumps cross from either side`, () => {
++  const { gap, launch, transferLaunch } = band;
++  const body = 1.65 * 0.55;
++  for (const frequency of [20, 30, 60, 120]) {
++    for (const low of [body, body + 2.6]) for (const high of [gap - body, gap - body - 2.6]) {
++      for (const [start, direction, opposite] of [[low, 1, high], [high, -1, low]]) {
++        for (const boostAfter of [null, 0, DOUBLE_JUMP_MS / 1000]) {
++          const boostStep = boostAfter === null ? -1 : Math.floor(boostAfter * frequency);
++          let step = { y: start, speed: launch * direction, grounded: false };
++          let crossed = false;
++          let excursion = 0;
++          for (let i = 0; i < 8 * frequency && !step.grounded; i++) {
++            const speed = i === boostStep ? transferLaunch * direction : step.speed;
++            step = stepBand(step.y, speed, low, high, 1 / frequency, band);
++            excursion = Math.max(excursion, Math.abs(step.y - start));
++            crossed ||= (step.y - gap / 2) * direction > 0;
++          }
++          assert(excursion > 1, 'the jump lifted the player');
++          assert.equal(crossed, boostAfter !== null);
++          assert(step.grounded);
++          assert.equal(step.y, boostAfter === null ? start : opposite);
++        }
++      }
++    }
++  }
++});
++
++for (const [name, band] of [['Twin Rings', TWIN], ['Twin Helix', TWIST]]) test(`${name} jet hops stay on their deck and jet transfers move faster in both directions`, () => {
++  const body = 1.65 * 0.55;
++  const midpoint = band.gap / 2;
++  for (const frequency of [20, 30, 60, 120, 240]) {
++    for (const hedgeA of [0, 2.6, 3.1]) for (const hedgeB of [0, 2.6, 3.1]) {
++      const low = body + hedgeA;
++      const high = band.gap - body - hedgeB;
++      for (const [source, destination, direction] of [[low, high, 1], [high, low, -1]]) {
++        const flight = (speed, restart, second) => {
++          let step = { y: source, speed: speed * direction, grounded: false };
++          let peak = 0;
++          let crossed = false;
++          for (let frame = 0; frame < 12 * frequency; frame++) {
++            if (frame === second) step.speed = restart * direction;
++            step = stepBand(step.y, step.speed, low, high, 1 / frequency, band);
++            peak = Math.max(peak, direction * (step.y - source));
++            crossed ||= direction * (step.y - midpoint) > 0;
++            if (step.grounded) return { frame, peak, crossed, y: step.y };
++          }
++          assert.fail('expected the jump to land');
++        };
++        const jet = bandJetLaunch(source, band, false);
++        const standardHop = flight(band.launch);
++        const jetHop = flight(jet);
++        assert(!jetHop.crossed);
++        assert.equal(jetHop.y, source);
++        assert(jetHop.peak > standardHop.peak + 1, 'jet hops gain height');
++        for (const after of [0, 0.12, DOUBLE_JUMP_MS / 1000]) {
++          const second = Math.floor(after * frequency);
++          const standard = flight(band.launch, band.transferLaunch, second);
++          const boosted = flight(jet, bandJetLaunch(source, band, true), second);
++          assert(boosted.crossed);
++          assert.equal(boosted.y, destination);
++          assert(boosted.frame < standard.frame, 'jet transfers land faster');
++        }
++      }
++    }
++  }
++});
+diff --git a/shared/days.ts b/shared/days.ts
+index 2bce8e294dd213b356c311ef8cbefff31f526561..5a94160a0831cf0c4300fedd62f839efc65d03c1 100644
+--- a/shared/days.ts
++++ b/shared/days.ts
+@@ -5,6 +5,7 @@ export type CodevemberDay = {
+   day: number;
+   word: string;
+   live: boolean;
++  introTitle?: string;
+   blurb?: string;
+ };
+ 
+@@ -80,6 +81,7 @@ export const days: CodevemberDay[] = WORDS.map((word, index) => ({
+   day: index + 1,
+   word,
+   live: index + 1 in LIVE,
++  introTitle: index + 1 === 13 ? "Labyrinth-Cross Gravity" : undefined,
+   blurb: LIVE[index + 1]
+ }));
+ 
+diff --git a/shared/engine/Stage.tsx b/shared/engine/Stage.tsx
+index fe8a0cb40a60581ff1542f387c6858b52924be01..3641ee44678c088dee13cb8e7bbead19e9eaa9ad 100644
+--- a/shared/engine/Stage.tsx
++++ b/shared/engine/Stage.tsx
+@@ -255,7 +255,7 @@ function SceneWarmup({ phase, onCompiling, onReady, judge }: { phase: RefObject<
+ 
+ // The renderer lives for the whole visit. Moving between days swaps the scene under a fade,
+ // so there is no new GPU device, canvas or page load between them.
+-export default function Stage({ day, onStep }: { day: CodevemberDay; onStep: (step: LoadStep) => void }) {
++export default function Stage({ day, onStep, revealed }: { day: CodevemberDay; onStep: (step: LoadStep) => void; revealed: boolean }) {
+   const [loaded, setLoaded] = useState<LoadedDay | null>(null);
+   const [error, setError] = useState<Failure | null>(null);
+   const making = useRef<Promise<never> | null>(null);
+@@ -337,7 +337,7 @@ export default function Stage({ day, onStep }: { day: CodevemberDay; onStep: (st
+ 
+   useEffect(() => {
+     if (!loaded) return;
+-    document.title = `${String(loaded.day.day).padStart(2, "0")} ${loaded.day.word} | Codevember`;
++    document.title = loaded.day.introTitle ?? `${String(loaded.day.day).padStart(2, "0")} ${loaded.day.word} | Codevember`;
+   }, [loaded]);
+ 
+   return (
+@@ -431,6 +431,7 @@ export default function Stage({ day, onStep }: { day: CodevemberDay; onStep: (st
+ 
+       <Hud
+         day={day}
++        showIntro={revealed && !error && loaded?.day.day === day.day}
+         hint={loaded?.day.day === day.day ? definition?.hint : undefined}
+         hintControls={loaded?.day.day === day.day ? definition?.hintControls : undefined}
+         prompt={loaded?.day.day === day.day ? definition?.prompt : undefined}
+diff --git a/shared/engine/extents.tsx b/shared/engine/extents.tsx
+index 68c320351a0c1702a9bcfe1be9d83df7d22beb7b..7a71222fa0751e5ba8e56a62a5976285824c22d0 100644
+--- a/shared/engine/extents.tsx
++++ b/shared/engine/extents.tsx
+@@ -126,7 +126,7 @@ export function Extents({ centre, radius, floor, color = "#ffffff", endless }: E
+       const { period } = endless;
+       const { shift } = scratch;
+       const back = (value: number) => (Math.abs(value) > period ? -Math.round(value / period) * period : 0);
+-      shift.set(back(camera.position.x), 0, back(camera.position.z));
++      shift.set(endless.wrapX === false ? 0 : back(camera.position.x), 0, back(camera.position.z));
+       if (shift.x || shift.z) {
+         camera.position.add(shift);
+         camera.updateMatrixWorld();
+diff --git a/shared/engine/types.ts b/shared/engine/types.ts
+index fc631ee5f7d8c8ed2361ec4eced3a8ab30d6f329..691254e25eb79c3b26ee9579064dfa9cc0d53347 100644
+--- a/shared/engine/types.ts
++++ b/shared/engine/types.ts
+@@ -94,7 +94,7 @@ export type Look = {
+ // How far a day's camera may go: a sphere, and optionally a level it stays above. `endless` is for a world that repeats
+ // every `period` units across the ground: there is no sphere then, only the floor and a `ceiling`, and the camera is carried
+ // back a whole period whenever it strays more than one from the middle, which keeps numbers small however far it goes.
+-export type Extents = { centre: [number, number, number]; radius: number; floor?: number; color?: string; endless?: { period: number; ceiling: number } };
++export type Extents = { centre: [number, number, number]; radius: number; floor?: number; color?: string; endless?: { period: number; ceiling: number; wrapX?: boolean } };
+ 
+ // air is how thick the air gets, up to a limit. By default it thickens from the lens at a fixed rate. airRate changes that rate,
+ // and airBehindFocus starts it that far in front of the focus, so that depth reads the same at any zoom. sharpSky leaves
+diff --git a/shared/engine/walk-band.ts b/shared/engine/walk-band.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5c17fa9f812ba918176953d13637533630cc30a
+--- /dev/null
++++ b/shared/engine/walk-band.ts
+@@ -0,0 +1,53 @@
++export type WalkBand = {
++  gap: number;
++  halfWidth: number;
++  radius: number;
++  period: number;
++  gravity: number;
++  launch: number;
++  transferLaunch: number;
++  // For a twisted band, radians per metre around the middle of the corridor.
++  twistRate?: number;
++};
++
++export const DOUBLE_JUMP_MS = 280;
++
++export function jumpKind(previous: number, pressed: number, previousJet = false, jet = false) {
++  const elapsed = pressed - previous;
++  const transfer = previousJet === jet && elapsed >= 0 && elapsed <= DOUBLE_JUMP_MS;
++  if (jet) return transfer ? "jet-transfer" : "jet";
++  return transfer ? "transfer" : "normal";
++}
++
++export const clamp = (x: number, low: number, high: number) => Math.max(low, Math.min(high, x));
++const smooth = (t: number) => t * t * (3 - 2 * t);
++
++// y is the body's centre in the unwrapped corridor. The midpoint is an unstable equilibrium.
++export function bandGravity(y: number, gap: number, peak: number) {
++  const signed = clamp(2 * y / gap - 1, -1, 1);
++  return Math.sign(signed) * peak * smooth(Math.abs(signed));
++}
++
++// A single ignition targets a point short of the midpoint. Integrating gravity gives the launch energy needed
++// from the current altitude, including when the player starts from a hedge instead of the path.
++export function bandJetLaunch(y: number, band: WalkBand, transfer: boolean) {
++  if (transfer) return band.transferLaunch * 1.4;
++  const from = clamp(Math.abs(2 * y / band.gap - 1), 0, 1);
++  const to = from * 0.38;
++  const potential = (t: number) => t ** 3 * (1 - t / 2);
++  return Math.min(band.launch * 1.45, Math.sqrt(band.gravity * band.gap * (potential(from) - potential(to))));
++}
++
++export function bandRoll(y: number, gap: number) {
++  return Math.PI * smooth(clamp((y / gap - 0.36) / 0.28, 0, 1));
++}
++
++export function stepBand(
++  y: number, speed: number, low: number, high: number, dt: number, band: WalkBand
++) {
++  const velocity = speed + bandGravity(y, band.gap, band.gravity) * dt;
++  const next = y + velocity * dt;
++  if (next <= low && velocity <= 0) return { y: low, speed: 0, grounded: true };
++  if (next >= high && velocity >= 0) return { y: high, speed: 0, grounded: true };
++  return { y: clamp(next, low, high), speed: velocity, grounded: false };
++}
+diff --git a/shared/engine/walk.tsx b/shared/engine/walk.tsx
+index b638e6c58dcbcb9ac5cdb5462ce96a65852ed6f8..6db491c534917b154a949390067624a96a870f17 100644
+--- a/shared/engine/walk.tsx
++++ b/shared/engine/walk.tsx
+@@ -1,13 +1,14 @@
+ "use client";
+ 
+ import { useFrame, useThree } from "@react-three/fiber";
+-import { useEffect, useMemo, useRef } from "react";
++import { useCallback, useEffect, useMemo, useRef } from "react";
+ import * as THREE from "three/webgpu";
+ import { uniform } from "three/tsl";
+ import { cameraTaken, flyFov, orbitPoint } from "./controls";
+ import { rushAmount } from "./Post";
+ import { worldShifted } from "./extents";
+ import { sound } from "./sound";
++import { bandGravity, bandJetLaunch, bandRoll, clamp, jumpKind, stepBand, type WalkBand } from "./walk-band";
+ 
+ // Everything solid near a point, as boxes standing on the ground: each given by its extent across x and z and how high its
+ // top stands. A day hands over whatever is there within `reach` of x, z.
+@@ -15,9 +16,11 @@ export type Solids = (x: number, z: number, reach: number, add: (minX: number, m
+ 
+ // Whether someone is walking, for anything that wants to look different close up: `amount` runs from 0 in the air to 1
+ // on foot, easing between, and `walkAmount` is the same for shaders.
+-export const walking = { on: false, amount: 0 };
++export const walking = { on: false, amount: 0, jet: false };
+ export const walkAmount = uniform(0);
+ 
++type BandView = { position: [number, number, number]; target: [number, number, number] };
++
+ type WalkProps = {
+   on: boolean;
+   solids: Solids;
+@@ -26,6 +29,12 @@ type WalkProps = {
+   fov?: number;
+   // Which footstep sound, one of the `step` shot's kinds.
+   steps?: string;
++  jet?: boolean;
++  band?: WalkBand & {
++    inner: Solids;
++    onGravity: (force: number, grounded: boolean, inner: boolean, roll: number) => void;
++    flyView?: (x: number, z: number) => BandView;
++  };
+ };
+ 
+ const RADIUS = 0.42;
+@@ -40,6 +49,8 @@ const LOOK_SPEED = 0.0042;
+ // A jump, under a gravity much lighter than ours: up about five metres, well over a hedge, and a long drift down.
+ const GRAVITY = 4;
+ const LEAP = Math.sqrt(2 * GRAVITY * 3.75);
++const JET_SPEED = 12.5;
++const JET_TRANSFER_SPEED = 17;
+ const WALK_KEYS = new Set(["KeyW", "KeyA", "KeyS", "KeyD", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "ShiftLeft", "ShiftRight", "Space"]);
+ 
+ // Moves `current` toward `target` on a critically damped spring taking about `time` seconds, carrying `velocity`.
+@@ -55,10 +66,9 @@ export function damp(current: THREE.Vector3, target: THREE.Vector3, velocity: TH
+   }
+ }
+ 
+-// First-person walking for a day with ground to stand on: down to eye height, drag to look round, WASD or the arrows to
+-// walk (Shift to jog), Space to jump, and on a touch screen, hold still to walk the way you face, with a button to jump. While walking it takes the camera from
+-// the rig, keeps the orbit point where the eye rests, and hands both back on rising again.
+-export function Walk({ on, solids, eye = 1.65, fov: walkFov = 42, steps = "gravel" }: WalkProps) {
++// First-person walking: click for free mouse look, or drag and hold to move on a touch screen.
++// Walking takes the camera from the rig and hands it back on rising again.
++export function Walk({ on, solids, eye = 1.65, fov: walkFov = 42, steps = "gravel", band, jet = false }: WalkProps) {
+   const camera = useThree((state) => state.camera) as THREE.PerspectiveCamera;
+   const dom = useThree((state) => state.gl.domElement) as HTMLCanvasElement;
+ 
+@@ -81,10 +91,18 @@ export function Walk({ on, solids, eye = 1.65, fov: walkFov = 42, steps = "grave
+     velocity: new THREE.Vector3(),
+     // How high the feet are off the ground, how fast they rise, and whether they stand on something.
+     height: 0,
++    band: undefined as WalkProps["band"],
++    roll: 0,
+     rise: 0,
+     grounded: true,
+     // How much longer a press of jump waits to be used: one just before landing still jumps.
+     jump: 0,
++    jumpType: "normal" as ReturnType<typeof jumpKind>,
++    lastJumpPress: -Infinity,
++    lastJumpJet: false,
++    canBoost: false,
++    jetSpeed: 0,
++    jetAmount: 0,
+     travelled: 0,
+     steps: 0,
+     focus: 4,
+@@ -95,6 +113,9 @@ export function Walk({ on, solids, eye = 1.65, fov: walkFov = 42, steps = "grave
+   const scratch = useMemo(
+     () => ({
+       euler: new THREE.Euler(0, 0, 0, "YXZ"),
++      twist: new THREE.Quaternion(),
++      pitchAxis: new THREE.Vector3(1, 0, 0),
++      rollAxis: new THREE.Vector3(0, 0, 1),
+       forward: new THREE.Vector3(),
+       wish: new THREE.Vector3(),
+       look: new THREE.Vector3(),
+@@ -103,10 +124,20 @@ export function Walk({ on, solids, eye = 1.65, fov: walkFov = 42, steps = "grave
+     []
+   );
+ 
++  const pressJump = useCallback((pressedAt: number, useJet = false) => {
++    const run = state.current;
++    if (run.mode !== "walk") return;
++    run.jumpType = jumpKind(run.band ? run.lastJumpPress : -Infinity, pressedAt, run.lastJumpJet, useJet);
++    const transfer = run.jumpType === "transfer" || run.jumpType === "jet-transfer";
++    run.lastJumpPress = transfer ? -Infinity : pressedAt;
++    run.lastJumpJet = useJet;
++    run.jump = 0.25;
++  }, []);
++
+   // Moves a point out of anything solid it stands in, by no more than `most` from any one thing, so a hedge that grows up
+   // through the walker eases them aside rather than throwing them.
+-  const resolve = (p: THREE.Vector3, most: number, feet = 0) => {
+-    solids(p.x, p.z, RADIUS + 2, (minX, minZ, maxX, maxZ, top) => {
++  const resolve = (p: THREE.Vector3, most: number, feet = 0, boxes = solids) => {
++    boxes(p.x, p.z, RADIUS + 2, (minX, minZ, maxX, maxZ, top) => {
+       if (top < feet + KNEE) return;
+       const nx = Math.min(maxX, Math.max(minX, p.x));
+       const nz = Math.min(maxZ, Math.max(minZ, p.z));
+@@ -132,9 +163,9 @@ export function Walk({ on, solids, eye = 1.65, fov: walkFov = 42, steps = "grave
+   };
+ 
+   // What the feet would rest on at a point: the top of anything under it no higher than a step up, or the ground.
+-  const floorAt = (p: THREE.Vector3, feet: number) => {
++  const floorAt = (p: THREE.Vector3, feet: number, boxes = solids) => {
+     let floor = 0;
+-    solids(p.x, p.z, RADIUS + 0.5, (minX, minZ, maxX, maxZ, top) => {
++    boxes(p.x, p.z, RADIUS + 0.5, (minX, minZ, maxX, maxZ, top) => {
+       if (top > feet + KNEE || p.x < minX - RADIUS * 0.5 || p.x > maxX + RADIUS * 0.5 || p.z < minZ - RADIUS * 0.5 || p.z > maxZ + RADIUS * 0.5) return;
+       floor = Math.max(floor, top);
+     });
+@@ -163,22 +194,36 @@ export function Walk({ on, solids, eye = 1.65, fov: walkFov = 42, steps = "grave
+   // Starts the move down to the ground, or back up into the air.
+   useEffect(() => {
+     const run = state.current;
+-    if (on === (run.mode === "walk")) return;
++    const newBand = band !== run.band;
++    run.band = band;
+     if (on) {
++      if (run.mode === "walk" && !newBand) return;
+       if (run.mode === "fly") run.flyFov = flyFov.current;
+       // No ride down: walking starts right where the eye is, looking the way it looks, and the walker falls from there
+       // into the maze, onto whatever is under them, a path or a hedge's top.
+       run.mode = "walk";
+       cameraTaken.current = true;
+       run.position.set(camera.position.x, 0, camera.position.z);
+-      scratch.euler.setFromQuaternion(camera.quaternion, "YXZ");
+-      run.yaw = scratch.euler.y;
+-      run.pitch = Math.max(-1.3, Math.min(1.3, scratch.euler.x));
+-      // Already moving up or down, as on leaving a rise back up halfway, it carries on that way.
+       const falling = Math.max(0, camera.position.y - eye);
+-      Object.assign(run, { height: falling, rise: run.lift.y, grounded: falling < 0.05, jump: 0 });
++      const body = eye * 0.55;
++      const outside = band && (Math.abs(camera.position.x) >= band.halfWidth || camera.position.y > band.gap);
++      const fromInner = band && !outside && camera.position.y > band.gap / 2;
++      const height = band
++        ? outside ? band.gap * 0.32 : clamp(camera.position.y - (fromInner ? -1 : 1) * (eye - body), body, band.gap - body)
++        : falling;
++      run.roll = band ? bandRoll(height, band.gap) : 0;
++      if (band) run.position.x = clamp(run.position.x, -band.halfWidth + 1.35, band.halfWidth - 1.35);
++      const direction = camera.getWorldDirection(scratch.look);
++      if (band?.twistRate !== undefined) direction.applyAxisAngle(scratch.pitchAxis, Math.atan(band.twistRate * run.position.x));
++      run.yaw = Math.atan2(-direction.x, -direction.z);
++      run.pitch = clamp(Math.asin(direction.y) * (fromInner ? -1 : 1), -1.3, 1.3);
++      Object.assign(run, { height, rise: newBand || outside ? 0 : run.lift.y, grounded: !band && falling < 0.05, jump: 0, lastJumpPress: -Infinity, canBoost: false, jetSpeed: 0 });
+       run.velocity.set(run.lift.x, 0, run.lift.z);
+     } else {
++      const doc = dom.ownerDocument;
++      if (doc.pointerLockElement === dom) doc.exitPointerLock();
++      const alreadyRising = run.mode === "up";
++      if (run.mode === "fly" || (alreadyRising && !newBand)) return;
+       run.mode = "up";
+       // Up just clear of the hedges, about a metre over the tallest top near by, looking exactly the way the walker looked:
+       // the eye and the point it looks at rise together, so the view lifts without turning. Already higher, as at the top
+@@ -189,13 +234,27 @@ export function Walk({ on, solids, eye = 1.65, fov: walkFov = 42, steps = "grave
+       scratch.euler.set(run.pitch, run.yaw, 0, "YXZ");
+       run.toQuaternion.setFromEuler(scratch.euler);
+       run.toTarget.set(0, 0, -1).applyEuler(scratch.euler).multiplyScalar(8).add(run.toPosition);
++      if (band) {
++        if (band.flyView) {
++          const view = band.flyView(camera.position.x, camera.position.z);
++          run.toPosition.set(...view.position);
++          run.toTarget.set(...view.target);
++        } else {
++          run.toPosition.set((camera.position.x < 0 ? -1 : 1) * (band.halfWidth + 1.55 * band.radius), band.radius + 12, camera.position.z + 20);
++          run.toTarget.set(0, band.radius, camera.position.z);
++        }
++        scratch.look.subVectors(run.toTarget, run.toPosition).normalize();
++        scratch.euler.set(Math.asin(scratch.look.y), Math.atan2(-scratch.look.x, -scratch.look.z), 0, "YXZ");
++        run.toQuaternion.setFromEuler(scratch.euler);
++      }
+       run.rising = 0;
+       // Eases off from however the walker was moving, a jump's rise included.
+-      run.lift.set(run.velocity.x, run.grounded ? 0 : run.rise, run.velocity.z);
++      if (!alreadyRising) run.lift.set(run.velocity.x, run.grounded ? 0 : run.rise, run.velocity.z);
+     }
+     walking.on = on;
++    walking.jet = false;
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+-  }, [on, camera]);
++  }, [on, band, camera, dom]);
+ 
+   // On a touch screen, a button to jump while walking.
+   useEffect(() => {
+@@ -207,15 +266,20 @@ export function Walk({ on, solids, eye = 1.65, fov: walkFov = 42, steps = "grave
+     const press = (event: PointerEvent) => {
+       event.preventDefault();
+       event.stopPropagation();
+-      state.current.jump = 0.25;
++      if (event.isPrimary && event.button === 0) pressJump(event.timeStamp);
++    };
++    const activate = (event: MouseEvent) => {
++      if (event.detail === 0) pressJump(event.timeStamp);
+     };
+     button.addEventListener("pointerdown", press);
++    button.addEventListener("click", activate);
+     document.body.appendChild(button);
+     return () => {
+       button.removeEventListener("pointerdown", press);
++      button.removeEventListener("click", activate);
+       button.remove();
+     };
+-  }, [on]);
++  }, [on, pressJump]);
+ 
+   // Gives the camera back to the rig if the day goes while walking.
+   useEffect(
+@@ -223,6 +287,7 @@ export function Walk({ on, solids, eye = 1.65, fov: walkFov = 42, steps = "grave
+       cameraTaken.current = false;
+       walking.on = false;
+       walking.amount = 0;
++      walking.jet = false;
+       walkAmount.value = 0;
+       rushAmount.value = 0;
+     },
+@@ -241,15 +306,35 @@ export function Walk({ on, solids, eye = 1.65, fov: walkFov = 42, steps = "grave
+     };
+   }, []);
+ 
+-  // Drag to look round; on a touch screen, a press held still walks forward until it lifts.
++  // Mouse look uses relative movement after the canvas captures the pointer. Touch and browsers that cannot capture
++  // the pointer use drag deltas, and holding a touch still walks forward.
+   useEffect(() => {
+     const run = state.current;
++    const doc = dom.ownerDocument;
+     const drag = { id: -1, x: 0, y: 0, startX: 0, startY: 0, timer: 0 };
++    let disposed = false;
+     const active = () => run.mode === "walk";
++    const locked = () => doc.pointerLockElement === dom;
++    const turn = (dx: number, dy: number) => {
++      // Screen-right reverses on the inner deck.
++      run.yaw -= dx * LOOK_SPEED * Math.cos(run.roll);
++      run.pitch = clamp(run.pitch - dy * LOOK_SPEED, -1.3, 1.3);
++    };
++    const captureMouse = async () => {
++      try {
++        await dom.requestPointerLock();
++        if ((disposed || !active()) && locked()) doc.exitPointerLock();
++      } catch {
++        // Embedded pages and some browsers block pointer lock. Dragging still works.
++      }
++    };
+     const onDown = (event: PointerEvent) => {
+-      if (!active() || drag.id !== -1 || (event.pointerType === "mouse" && event.button !== 0)) return;
++      const mouse = event.pointerType === "mouse";
++      if (!active() || drag.id !== -1 || (mouse && (event.button !== 0 || locked()))) return;
+       Object.assign(drag, { id: event.pointerId, x: event.clientX, y: event.clientY, startX: event.clientX, startY: event.clientY });
+-      if (event.pointerType !== "mouse") {
++      if (mouse) {
++        if (!doc.pointerLockElement) void captureMouse();
++      } else {
+         window.clearTimeout(drag.timer);
+         drag.timer = window.setTimeout(() => {
+           if (drag.id !== -1 && Math.hypot(drag.x - drag.startX, drag.y - drag.startY) < 10) run.holding = true;
+@@ -257,30 +342,42 @@ export function Walk({ on, solids, eye = 1.65, fov: walkFov = 42, steps = "grave
+       }
+     };
+     const onMove = (event: PointerEvent) => {
+-      if (event.pointerId !== drag.id || !active()) return;
+-      // The same way round as the orbit: drag right to look right, drag down to look down.
+-      run.yaw -= (event.clientX - drag.x) * LOOK_SPEED;
+-      run.pitch = Math.max(-1.3, Math.min(1.3, run.pitch - (event.clientY - drag.y) * LOOK_SPEED));
++      if (event.pointerId !== drag.id || !active() || (event.pointerType === "mouse" && locked())) return;
++      turn(event.clientX - drag.x, event.clientY - drag.y);
+       drag.x = event.clientX;
+       drag.y = event.clientY;
+     };
+-    const onUp = (event: PointerEvent) => {
+-      if (event.pointerId !== drag.id) return;
++    const onMouseMove = (event: MouseEvent) => {
++      if (active() && locked()) turn(event.movementX, event.movementY);
++    };
++    const endDrag = () => {
+       drag.id = -1;
+       window.clearTimeout(drag.timer);
+       run.holding = false;
+     };
++    const onUp = (event: PointerEvent) => {
++      if (event.pointerId === drag.id) endDrag();
++    };
+     const onKey = (event: KeyboardEvent) => {
++      if (event.code === "Escape" && event.type === "keydown" && locked()) {
++        doc.exitPointerLock();
++        return;
++      }
+       if (!WALK_KEYS.has(event.code)) return;
+       if (event.metaKey || event.ctrlKey || event.altKey) return;
+       const element = event.target as HTMLElement | null;
+       // Not while typing; a slider or the switch just pressed to start walking can keep the focus.
+       if (element?.tagName === "INPUT" && !["range", "checkbox"].includes((element as HTMLInputElement).type)) return;
+       if (event.code === "Space") {
++        if (event.type === "keyup") run.keys.delete("Space");
+         if (!active()) return;
+         // Not to scroll the page, nor to flip the switch just pressed.
+         event.preventDefault();
+-        if (event.type === "keydown" && !event.repeat) run.jump = 0.25;
++        if (event.type === "keydown" && !event.repeat) {
++          const useJet = jet && event.shiftKey;
++          if (useJet) run.keys.add("Space");
++          pressJump(event.timeStamp, useJet);
++        }
+         return;
+       }
+       if (event.type === "keydown") run.keys.add(event.code);
+@@ -288,26 +385,34 @@ export function Walk({ on, solids, eye = 1.65, fov: walkFov = 42, steps = "grave
+     };
+     const onBlur = () => {
+       run.keys.clear();
+-      run.holding = false;
++      endDrag();
++      run.lastJumpPress = -Infinity;
++      run.jump = 0;
+     };
+     dom.addEventListener("pointerdown", onDown);
+     dom.addEventListener("pointermove", onMove);
+-    dom.addEventListener("pointerup", onUp);
+-    dom.addEventListener("pointercancel", onUp);
++    doc.addEventListener("pointerup", onUp);
++    doc.addEventListener("pointercancel", onUp);
++    doc.addEventListener("pointerlockchange", endDrag);
++    doc.addEventListener("mousemove", onMouseMove);
+     window.addEventListener("keydown", onKey);
+     window.addEventListener("keyup", onKey);
+     window.addEventListener("blur", onBlur);
+     return () => {
+-      window.clearTimeout(drag.timer);
++      disposed = true;
++      endDrag();
++      if (locked()) doc.exitPointerLock();
+       dom.removeEventListener("pointerdown", onDown);
+       dom.removeEventListener("pointermove", onMove);
+-      dom.removeEventListener("pointerup", onUp);
+-      dom.removeEventListener("pointercancel", onUp);
++      doc.removeEventListener("pointerup", onUp);
++      doc.removeEventListener("pointercancel", onUp);
++      doc.removeEventListener("pointerlockchange", endDrag);
++      doc.removeEventListener("mousemove", onMouseMove);
+       window.removeEventListener("keydown", onKey);
+       window.removeEventListener("keyup", onKey);
+       window.removeEventListener("blur", onBlur);
+     };
+-  }, [dom]);
++  }, [dom, jet, pressJump]);
+ 
+   useFrame((_, rawDelta) => {
+     const run = state.current;
+@@ -322,35 +427,94 @@ export function Walk({ on, solids, eye = 1.65, fov: walkFov = 42, steps = "grave
+       const ahead = Math.max(held("KeyW", "ArrowUp"), run.holding ? 1 : 0) - held("KeyS", "ArrowDown");
+       const across = held("KeyD", "ArrowRight") - held("KeyA", "ArrowLeft");
+       forward.set(-Math.sin(run.yaw), 0, -Math.cos(run.yaw));
+-      wish.set(-forward.z, 0, forward.x).multiplyScalar(across).addScaledVector(forward, ahead);
++      wish.set(-forward.z, 0, forward.x).multiplyScalar(across * Math.cos(run.roll)).addScaledVector(forward, ahead);
+       if (wish.lengthSq() > 1) wish.normalize();
+-      run.velocity.lerp(wish.multiplyScalar(jogging ? JOG : PACE), 1 - Math.exp(-delta * 8));
+-      const moved = run.velocity.length() * delta;
+-      run.position.addScaledVector(run.velocity, delta);
+-      resolve(run.position, moved + 1.5 * delta, run.height);
+-      resolve(run.position, moved + 1.5 * delta, run.height);
+ 
+-      // Up and down: a jump from wherever the feet stand, falling slowly back to whatever is under them, a hedge's top
+-      // or the ground; walking off a hedge drops from it, and one growing underfoot lifts the walker with it.
+-      if (run.jump > 0 && run.grounded && run.mode === "walk") {
++      const inner = !!band && run.height > band.gap / 2;
++      const transfer = run.jumpType === "transfer" || run.jumpType === "jet-transfer";
++      if (run.jump > 0 && (run.grounded || (transfer && run.canBoost))) {
+         run.jump = 0;
+-        run.rise = LEAP;
++        run.canBoost = !!band && !transfer;
++        const firing = run.jumpType === "jet" || run.jumpType === "jet-transfer";
++        const launch = band
++          ? firing ? bandJetLaunch(run.height, band, transfer) : transfer ? band.transferLaunch : band.launch
++          : LEAP * (firing ? 1.65 : 1);
++        run.rise = launch * (inner ? -1 : 1);
+         run.grounded = false;
+-        sound.play("step", { variant: steps, gain: 2.6, pitch: 0.8 });
++        if (firing) {
++          run.jetSpeed = transfer ? JET_TRANSFER_SPEED : JET_SPEED;
++          run.velocity.copy(wish.lengthSq() > 0 ? wish : forward).normalize().multiplyScalar(run.jetSpeed);
++          sound.play("whoosh", { gain: transfer ? 1.6 : 1.1, pitch: transfer ? 0.84 : 1.05 });
++        } else {
++          sound.play("step", { variant: steps, gain: transfer ? 3.5 : 2.6, pitch: transfer ? 0.65 : 0.8 });
++        }
+       }
+       run.jump = Math.max(0, run.jump - delta);
+-      const floor = floorAt(run.position, run.height);
+-      if (run.grounded && floor < run.height - 0.05) run.grounded = false;
+-      if (!run.grounded) {
+-        run.rise -= GRAVITY * delta;
+-        run.height += run.rise * delta;
+-        if (run.height <= floor && run.rise <= 0) {
+-          sound.play("step", { variant: steps, gain: Math.min(3.6, 1.6 - run.rise * 0.32), pitch: 0.75 });
+-          run.height = floor;
+-          run.rise = 0;
+-          run.grounded = true;
++      if (!run.jetSpeed) run.velocity.lerp(wish.multiplyScalar(jogging ? JOG : PACE), 1 - Math.exp(-delta * 8));
++      else if (wish.lengthSq() > 0) run.velocity.lerp(wish.normalize().multiplyScalar(run.jetSpeed), 1 - Math.exp(-delta * 3.5));
++      else if (jogging && held("Space")) run.velocity.lerp(wish.copy(run.velocity).normalize().multiplyScalar(run.jetSpeed), 1 - Math.exp(-delta * 3.5));
++      else run.velocity.multiplyScalar(Math.exp(-delta * 0.58));
++      const moved = run.velocity.length() * delta;
++      const twistRate = band?.twistRate;
++      let dx = run.velocity.x * delta;
++      let dz = run.velocity.z * delta;
++      if (band && twistRate !== undefined) {
++        // In the twisted chart, increasing z also moves the ground across and tilts it. Convert the desired speed in
++        // the camera's local floor plane to chart motion before testing the maze's unbent collision boxes.
++        dz /= Math.hypot(1, twistRate * run.position.x);
++        dx += twistRate * (run.height - band.gap / 2) * dz;
++      } else if (band) dz *= band.period / (2 * Math.PI * (band.radius - run.height));
++      const body = eye * 0.55;
++      // Test fast movement in short steps so a jet cannot skip across a hedge or through its top.
++      const substeps = run.jetSpeed ? Math.max(1, Math.ceil(Math.hypot(dx, dz, run.rise * delta) / (RADIUS / 2))) : 1;
++      const dt = delta / substeps;
++      const shove = (moved + 1.5 * delta) / substeps;
++      const airborne = !run.grounded;
++      const incoming = Math.abs(run.rise);
++      for (let step = 0; step < substeps; step++) {
++        run.position.x += dx / substeps;
++        run.position.z += dz / substeps;
++        for (let i = 0; i < 2; i++) {
++          resolve(run.position, shove, run.height - (band ? body : 0));
++          if (band) {
++            resolve(run.position, shove, band.gap - run.height - body, band.inner);
++            run.position.x = clamp(run.position.x, -band.halfWidth + RADIUS, band.halfWidth - RADIUS);
++          }
++        }
++        if (band) {
++          const low = body + floorAt(run.position, run.height - body);
++          const high = band.gap - body - floorAt(run.position, band.gap - run.height - body, band.inner);
++          const support = run.height > band.gap / 2 ? high : low;
++          if (run.grounded && Math.abs(support - run.height) < 0.05) run.height = support;
++          const next = stepBand(run.height, run.rise, low, high, dt, band);
++          run.height = next.y;
++          run.rise = next.speed;
++          run.grounded = next.grounded;
++          if (next.grounded) run.canBoost = false;
++        } else {
++          const floor = floorAt(run.position, run.height);
++          if (run.grounded && floor < run.height - 0.05) run.grounded = false;
++          if (!run.grounded) {
++            run.rise -= GRAVITY * dt;
++            run.height += run.rise * dt;
++            if (run.height <= floor && run.rise <= 0) {
++              run.height = floor;
++              run.rise = 0;
++              run.grounded = true;
++            }
++          } else run.height = floor;
+         }
+-      } else run.height = floor;
++      }
++      if (band) {
++        run.roll = bandRoll(run.height, band.gap);
++        band.onGravity(bandGravity(run.height, band.gap, band.gravity), run.grounded, run.height > band.gap / 2, run.roll);
++      }
++      if (run.grounded && run.jetSpeed) {
++        run.jetSpeed = 0;
++        run.velocity.clampLength(0, jogging ? JOG : PACE);
++      }
++      walking.jet = run.jetSpeed > 0;
++      if (airborne && run.grounded) sound.play("step", { variant: steps, gain: Math.min(3.6, 1.6 + incoming * 0.32), pitch: 0.75 });
+ 
+       // A step each stride, each foot from its own side, a little harder when jogging.
+       const speed = run.velocity.length();
+@@ -366,24 +530,33 @@ export function Walk({ on, solids, eye = 1.65, fov: walkFov = 42, steps = "grave
+       const bob = (Math.cos(run.travelled * Math.PI * 2) - 1) * 0.5 * Math.min(1, speed / PACE) * (0.022 + Math.min(1, speed / JOG) * 0.025);
+ 
+       euler.set(run.pitch, run.yaw, 0);
+-      look.set(0, 0, -1).applyEuler(euler);
+-      const eyeAt = scratch.probe.set(run.position.x, run.height + eye + bob, run.position.z);
+-      camera.position.copy(eyeAt);
+-      camera.quaternion.setFromEuler(euler);
++      camera.quaternion.setFromEuler(band ? euler.set(0, run.yaw, 0) : euler);
++      if (band) {
++        camera.quaternion.multiply(scratch.twist.setFromAxisAngle(scratch.rollAxis, run.roll));
++        camera.quaternion.multiply(scratch.twist.setFromAxisAngle(scratch.pitchAxis, run.pitch));
++        if (twistRate !== undefined) {
++          camera.quaternion.premultiply(scratch.twist.setFromAxisAngle(scratch.pitchAxis, -Math.atan(twistRate * run.position.x)));
++        }
++      }
++      look.set(0, 0, -1).applyQuaternion(camera.quaternion);
++      const lift = band ? (eye - body + bob) * Math.cos(run.roll) : eye + bob;
++      camera.position.set(run.position.x, run.height + lift, run.position.z);
+       // Running flat out, the view widens a fifth more and its edges streak.
+       run.sprint += (Math.max(0, Math.min(1, (speed - PACE) / (JOG - PACE))) - run.sprint) * (1 - Math.exp(-delta * 4));
+-      rushAmount.value = run.sprint;
++      run.jetAmount += (Number(walking.jet) - run.jetAmount) * (1 - Math.exp(-delta * (walking.jet ? 9 : 4)));
++      rushAmount.value = Math.max(run.sprint, 1.25 * run.jetAmount);
+       // On a phone held upright the same field would be a slot side to side, so it opens until it is about 65 degrees
+       // across, short of turning into a fisheye.
+       const upright = camera.aspect < 1 ? Math.min(105, THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(32.5)) / camera.aspect))) : 0;
+-      camera.fov += (Math.max(walkFov, upright) * (1 + run.sprint * 0.2) - camera.fov) * (1 - Math.exp(-delta * 3));
++      camera.fov += (Math.max(walkFov, upright) * (1 + Math.max(0.2 * run.sprint, 0.28 * run.jetAmount)) - camera.fov) * (1 - Math.exp(-delta * 3));
+       // Everything that looks different on foot eases over as the walker comes down, not all at once.
+       walking.amount += (1 - walking.amount) * (1 - Math.exp(-delta * 2.5));
+       camera.updateProjectionMatrix();
+       camera.updateMatrixWorld();
+ 
+       // The point looked at rests on whatever the eye meets, so focus and anything keyed to the view follow it.
+-      run.focus += (Math.max(1.5, clearAhead(camera.position, look, 9)) - run.focus) * (1 - Math.exp(-delta * 6));
++      const focus = band ? 7 : Math.max(1.5, clearAhead(camera.position, look, 9));
++      run.focus += (focus - run.focus) * (1 - Math.exp(-delta * 6));
+       orbitPoint.current?.copy(camera.position).addScaledVector(look, run.focus);
+     } else {
+       // Rising back up into the air over where the walker was: carried there on a damped spring from however it was
+@@ -396,7 +569,8 @@ export function Walk({ on, solids, eye = 1.65, fov: walkFov = 42, steps = "grave
+       camera.updateMatrixWorld();
+       walking.amount *= Math.exp(-delta * 3);
+       run.sprint *= Math.exp(-delta * 4);
+-      rushAmount.value = run.sprint;
++      run.jetAmount *= Math.exp(-delta * 4);
++      rushAmount.value = Math.max(run.sprint, 1.25 * run.jetAmount);
+       // The orbit point rides out ahead of the eye to where the rig will pick it up.
+       camera.getWorldDirection(look);
+       orbitPoint.current?.copy(camera.position).addScaledVector(look, run.toPosition.distanceTo(run.toTarget));
+@@ -409,6 +583,7 @@ export function Walk({ on, solids, eye = 1.65, fov: walkFov = 42, steps = "grave
+         camera.fov = run.flyFov;
+         camera.updateProjectionMatrix();
+         walking.amount = 0;
++        run.jetAmount = 0;
+         run.sprint = rushAmount.value = 0;
+         run.lift.set(0, 0, 0);
+         orbitPoint.current?.copy(run.toTarget);
+diff --git a/shared/ui/Hud.tsx b/shared/ui/Hud.tsx
+index d0865d5c22958f2450b1653b736fac332dba327e..fa0351d7bf5dccba88f67c07527b8884ca1d7b14 100644
+--- a/shared/ui/Hud.tsx
++++ b/shared/ui/Hud.tsx
+@@ -9,14 +9,8 @@ import { narrowScreen, type QualityChoice } from "../engine/quality";
+ import type { SettingsStore } from "../engine/settings";
+ import type { ColourSetting, OverviewSection, QualityTier, Setting } from "../engine/types";
+ import { resetPrompt, usePromptDone } from "../engine/prompt";
+-import { GithubIcon, REPO } from "./github";
+-import { FollowCard } from "./Follow";
+-import { ShareButton } from "./Share";
+-import { LINKEDIN_URL, LinkedInIcon, X_URL, XIcon } from "./social";
+-import { track } from "../engine/track";
+ import { sound, useSoundOn } from "../engine/sound";
+ import { SETTLE, TextMotion, fade, inTurn, rise, riseBig } from "./motion";
+-import { FrameGraph } from "./FrameGraph";
+ import { Overview } from "./Overview";
+ 
+ const pad = (day: number) => String(day).padStart(2, "0");
+@@ -501,6 +495,7 @@ const CHOICES: { value: QualityChoice; label: string }[] = [
+ 
+ type HudProps = {
+   day: CodevemberDay;
++  showIntro: boolean;
+   hint?: string;
+   hintControls?: string;
+   prompt?: { title: string; detail?: string; high?: boolean; low?: boolean; phoneUp?: number; phoneAside?: boolean };
+@@ -530,7 +525,26 @@ function ControlRow({ name, setting, store }: { name: string; setting: Setting;
+   );
+ }
+ 
+-export function Hud({ day, hint, hintControls, prompt, notes, overview, Overlay, settings, phonePills, phoneDock, phoneDockPills, tier, choice, onChoice, isWebGPU, fpsRef }: HudProps) {
++function GameIntro({ title }: { title: string }) {
++  const [visible, setVisible] = useState(true);
++
++  useEffect(() => {
++    const timer = window.setTimeout(() => setVisible(false), 3_000);
++    return () => window.clearTimeout(timer);
++  }, []);
++
++  return (
++    <AnimatePresence>
++      {visible && (
++        <motion.div className="cv-title-row" exit={{ opacity: 0, transition: { duration: 0.65, ease: "easeOut" } }} aria-hidden="true">
++          <motion.h1 className="cv-project-title" variants={riseBig} initial="hidden" animate="show">{title}</motion.h1>
++        </motion.div>
++      )}
++    </AnimatePresence>
++  );
++}
++
++export function Hud({ day, showIntro, hint, hintControls, prompt, notes, overview, Overlay, settings, phonePills, phoneDock, phoneDockPills, tier, choice, onChoice, isWebGPU, fpsRef }: HudProps) {
+   const router = useRouter();
+   const [panelOpen, setPanelOpen] = useState(false);
+   const [hidden, setHidden] = useState(false);
+@@ -556,8 +570,15 @@ export function Hud({ day, hint, hintControls, prompt, notes, overview, Overlay,
+   useEffect(() => {
+     const onKey = (event: KeyboardEvent) => {
+       if (event.metaKey || event.ctrlKey || event.altKey) return;
+-      if ((event.target as HTMLElement | null)?.tagName === "TEXTAREA") return;
+-      if (event.key === "h" || event.key === "H") setHidden((value) => !value);
++      const target = event.target;
++      if (target instanceof HTMLElement && (target.isContentEditable || target.closest("textarea, input:not([type=checkbox]):not([type=range]), select"))) return;
++      if (event.code === "KeyF" || event.key.toLowerCase() === "h") {
++        if (!event.repeat) {
++          event.preventDefault();
++          setHidden((value) => !value);
++        }
++        return;
++      }
+       if (event.key === "[" && previous) router.push(dayHref(previous));
+       if (event.key === "]" && next) router.push(dayHref(next));
+     };
+@@ -572,7 +593,7 @@ export function Hud({ day, hint, hintControls, prompt, notes, overview, Overlay,
+ 
+   return (
+     <TextMotion>
+-    <div className={`cv-hud ${hidden ? "cv-hud-hidden" : ""}`}>
++    <div className={`cv-hud ${hidden ? "cv-hud-hidden" : ""}`} inert={hidden}>
+       <header className="cv-bar">
+         <Link className="cv-pill cv-calendar-pill" href="/" prefetch={false}>
+           Codevember Calendar
+@@ -588,28 +609,15 @@ export function Hud({ day, hint, hintControls, prompt, notes, overview, Overlay,
+           </div>
+         ) : null}
+         <div className="cv-bar-actions">
+-        <a className="cv-pill cv-round" href={REPO} target="_blank" rel="noreferrer" aria-label="The code on GitHub" onClick={() => track("bar-github")}>
+-          <GithubIcon />
+-        </a>
+-        <a className="cv-pill cv-round" href={X_URL} target="_blank" rel="noreferrer" aria-label="Adam on X" onClick={() => track("bar-x")}>
+-          <XIcon />
+-        </a>
+-        <a className="cv-pill cv-round" href={LINKEDIN_URL} target="_blank" rel="noreferrer" aria-label="Adam on LinkedIn" onClick={() => track("bar-linkedin")}>
+-          <LinkedInIcon />
+-        </a>
+-        <ShareButton day={day} />
+-        <button type="button" className="cv-pill" aria-pressed={soundOn} onClick={() => sound.toggle()}>
+-          <Swap text={soundOn ? "Sound on" : "Sound off"} />
+-        </button>
+-        <button
+-          type="button"
+-          className="cv-pill cv-panel-pill"
+-          aria-expanded={panelOpen}
+-          aria-controls="cv-panel"
+-          onClick={() => setPanelOpen((open) => !open)}
+-        >
+-          <Swap text={panelOpen ? "Close" : "Tune"} />
+-        </button>
++          <button
++            type="button"
++            className="cv-pill cv-panel-pill"
++            aria-expanded={panelOpen}
++            aria-controls="cv-panel"
++            onClick={() => setPanelOpen((open) => !open)}
++          >
++            <Swap text={panelOpen ? "Close" : "Tune"} />
++          </button>
+         </div>
+       </header>
+ 
+@@ -617,17 +625,17 @@ export function Hud({ day, hint, hintControls, prompt, notes, overview, Overlay,
+ 
+       <div className="cv-title" key={day.day}>
+         <motion.div variants={inTurn(0.09, 0.12)} initial="hidden" animate="show">
+-          <motion.p className="cv-title-day" variants={rise}>
+-            Day {pad(day.day)}
+-          </motion.p>
+-          <div className="cv-title-row">
+-            <motion.h1 variants={riseBig}>{day.word}</motion.h1>
+-            {isTouch ? null : (
+-              <motion.div variants={fade}>
+-                <FlyKeys />
+-              </motion.div>
+-            )}
+-          </div>
++          {day.introTitle ? (
++            showIntro && <GameIntro title={day.introTitle} />
++          ) : (
++            <>
++              <motion.p className="cv-title-day" variants={rise}>Day {pad(day.day)}</motion.p>
++              <div className="cv-title-row">
++                <motion.h1 variants={riseBig}>{day.word}</motion.h1>
++                {!isTouch && <motion.div variants={fade}><FlyKeys /></motion.div>}
++              </div>
++            </>
++          )}
+           <motion.div variants={rise}>
+             {/* The title stands on this, so as it closes the title comes down to the bottom corner. */}
+             <motion.div className="cv-hint-room" initial={false} animate={{ height: touched ? 0 : "auto", opacity: touched ? 0 : 1 }} transition={SETTLE}>
+@@ -676,6 +684,12 @@ export function Hud({ day, hint, hintControls, prompt, notes, overview, Overlay,
+         <div id="cv-panel-body" className="cv-panel-body" inert={!panelOpen}>
+           <div className="cv-panel-inner">
+             <motion.div className="cv-panel-scroll" key={`controls-${day.day}`} variants={inTurn(0.035, 0.1)} initial="hidden" animate={panelOpen ? "show" : "hidden"}>
++              <motion.div className="cv-panel-row" variants={rise}>
++                <label className="cv-control cv-control-row">
++                  <span>Sound</span>
++                  <input className="cv-switch" type="checkbox" role="switch" checked={soundOn} onChange={(event) => sound.setMuted(!event.currentTarget.checked)} />
++                </label>
++              </motion.div>
+               {hasControls
+                 ? Object.entries(settings.schema).map(([name, setting]) => <ControlRow key={name} name={name} setting={setting} store={settings} />)
+                 : null}
+@@ -705,8 +719,6 @@ export function Hud({ day, hint, hintControls, prompt, notes, overview, Overlay,
+               <p className="cv-stats">
+                 {isWebGPU ? "WebGPU" : "WebGL fallback"} · {isWebGPU ? tier : "low"} · <span ref={fpsRef as RefObject<HTMLSpanElement>}>…</span>
+               </p>
+-              {/* Frame times while developing only; the deployed site never shows them. */}
+-              {process.env.NODE_ENV !== "production" ? <FrameGraph /> : null}
+             </footer>
+           </div>
+         </div>
+@@ -722,8 +734,6 @@ export function Hud({ day, hint, hintControls, prompt, notes, overview, Overlay,
+         ) : null}
+       </AnimatePresence>
+ 
+-      <FollowCard dayNumber={day.day} />
+-
+       <motion.p className="cv-credit" variants={fade} initial="hidden" animate="show">
+         Built with{" "}
+         <a href="https://r3f.docs.pmnd.rs/" target="_blank" rel="noreferrer">
+diff --git a/shared/ui/Loader.tsx b/shared/ui/Loader.tsx
+index 00e2bc3c8d54b5f952f96236f21898eff9f73430..f05cb259f86e5c8c92470f3beeb9ae441a0ee52d 100644
+--- a/shared/ui/Loader.tsx
++++ b/shared/ui/Loader.tsx
+@@ -20,7 +20,7 @@ const STEPS: Record<LoadStep, { to: number; seconds: number; label: string }> =
+ };
+ 
+ // For a day, its number and word; without one, the calendar of them all.
+-export function Loader({ day, step }: { day?: CodevemberDay; step: LoadStep }) {
++export function Loader({ day, step, onRevealed }: { day?: CodevemberDay; step: LoadStep; onRevealed?: () => void }) {
+   const [armed, setArmed] = useState(false);
+ 
+   // One frame at zero first, otherwise the opening step has nothing to transition from.
+@@ -33,20 +33,30 @@ export function Loader({ day, step }: { day?: CodevemberDay; step: LoadStep }) {
+ 
+   return (
+     <TextMotion>
+-    <div className={`cv-loader ${step === "done" ? "cv-loader-done" : ""}`} aria-hidden={step === "done"}>
++    <div
++      className={`cv-loader ${step === "done" ? "cv-loader-done" : ""}`}
++      aria-hidden={step === "done"}
++      onTransitionEnd={(event) => {
++        if (step === "done" && event.target === event.currentTarget && event.propertyName === "opacity") onRevealed?.();
++      }}
++    >
+       <header className="cv-bar">
+         <Link className="cv-mark" href="/" prefetch={false}>
+           Codevember
+         </Link>
+       </header>
+-      <motion.div variants={inTurn(0.08)} initial="hidden" animate="show">
+-        <motion.p className="cv-title-day" variants={rise}>
+-          {day ? `Day ${String(day.day).padStart(2, "0")}` : "November 2026"}
+-        </motion.p>
+-        <motion.p className="cv-loader-word" variants={riseBig}>
+-          {day ? day.word : "Codevember"}
+-        </motion.p>
+-      </motion.div>
++      {day?.introTitle ? (
++        <p className="cv-loader-word cv-project-title">{day.introTitle}</p>
++      ) : (
++        <motion.div variants={inTurn(0.08)} initial="hidden" animate="show">
++          <motion.p className="cv-title-day" variants={rise}>
++            {day ? `Day ${String(day.day).padStart(2, "0")}` : "November 2026"}
++          </motion.p>
++          <motion.p className="cv-loader-word" variants={riseBig}>
++            {day ? day.word : "Codevember"}
++          </motion.p>
++        </motion.div>
++      )}
+       <div className="cv-loader-track" role="progressbar" aria-label={label}>
+         <span style={{ transform: `scaleX(${armed ? to : 0})`, transitionDuration: `${seconds}s` }} />
+       </div>
+diff --git a/shared/ui/Shell.tsx b/shared/ui/Shell.tsx
+index f1af584aebb82d6359385ff272ea1dbe5909e749..a3f77700d86b5772f086440b33e11cfddd291c68 100644
+--- a/shared/ui/Shell.tsx
++++ b/shared/ui/Shell.tsx
+@@ -1,8 +1,9 @@
+ "use client";
+ 
++import '../../13-labyrinth/labyrinth.css';
+ import dynamic from "next/dynamic";
+ import { usePathname } from "next/navigation";
+-import { Component, useState, type ReactNode } from "react";
++import { Component, useCallback, useState, type ReactNode } from "react";
+ import { dayFromPath, type CodevemberDay } from "../days";
+ import { explain, reportFailure } from "../engine/failure";
+ import { withRetries } from "../engine/retry";
+@@ -13,11 +14,16 @@ const Stage = dynamic(() => withRetries(() => import("../engine/Stage")), { ssr:
+ // The loader sits outside the lazy Stage, so it is in the first paint, before three.js downloads.
+ function Experience({ day }: { day: CodevemberDay }) {
+   const [step, setStep] = useState<LoadStep>("engine");
++  const [revealed, setRevealed] = useState(false);
++  const onStep = useCallback((next: LoadStep) => {
++    if (next !== "done") setRevealed(false);
++    setStep(next);
++  }, []);
+ 
+   return (
+     <>
+-      <Stage day={day} onStep={setStep} />
+-      <Loader day={day} step={step} />
++      <Stage day={day} onStep={onStep} revealed={revealed} />
++      <Loader day={day} step={step} onRevealed={() => setRevealed(true)} />
+     </>
+   );
+ }
