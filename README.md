@@ -1,12 +1,28 @@
 # Labyrinth-Cross Gravity
 
-A source patch for Adam Chernick’s [Codevember 2026 Day 13 — Labyrinth](https://github.com/acher249/codevember-2026/tree/3607d4d82bc9835a6d5fd9616033255b2b324c56/13-labyrinth). The patch adds Twin Rings, Twin Helix, world transitions, gravity reversal, Jet jumps, and automatic Natural/Tron switching. It also updates mouse look, the HUD, and the opening title.
+简体中文 · [English](README.en.md)
 
-## Apply the patch
+在双螺旋迷宫里，对面的树篱也是你的下一段路。按住 **Shift** 双击 **空格**，从一条迷宫喷气跃向另一条。穿过重力中点时视角翻转，开启 **Auto Style** 后，场景也会在 Natural 和 Tron 之间切换。
 
-From a clean checkout of upstream commit `3607d4d82bc9835a6d5fd9616033255b2b324c56`, apply the downloaded patch:
+![Twin Helix 第一人称喷气穿越](demo/jet-crossing.gif)
+
+| 穿越前 · Natural | 重力反向后 · Tron |
+| --- | --- |
+| ![第一人称望向交错的双螺旋](demo/jet-natural.jpg) | ![喷气穿越时两条迷宫切换为 Tron](demo/jet-tron.jpg) |
+
+## 玩法
+
+- 在 **Controls → World** 选择 **Twin Helix** 或 **Twin Rings**。原版单层 **Twist** 仍可选。
+- **Walk** 模式点击画面后移动鼠标转向，按 **Esc** 释放鼠标，使用 **WASD** 或方向键移动。
+- 单按 **空格** 普通跳，双击 **空格** 跨到对侧。按住 **Shift** 可喷气跳或喷气跨越。
+- **Auto Style** 每 5 秒切换风格，跨过重力中点时立即切换并重新计时。按 **F** 隐藏或恢复界面。
+
+## 本地运行
+
+本仓库提供基于 Adam Chernick 的 [Codevember 2026 Day 13](https://github.com/acher249/codevember-2026/tree/3607d4d82bc9835a6d5fd9616033255b2b324c56/13-labyrinth) 的源码增量。用 Node.js 24，在干净的上游工作区检出指定提交。将本仓库的 [补丁](cross-gravity.patch) 下载到本地后运行以下命令，并替换补丁路径。
 
 ```sh
+git checkout 3607d4d82bc9835a6d5fd9616033255b2b324c56
 git apply --check /path/to/cross-gravity.patch
 git apply /path/to/cross-gravity.patch
 npm ci
@@ -14,22 +30,8 @@ node --test scripts/test-twin.mjs
 npm run dev
 ```
 
-Open `/13-labyrinth/`. Choose Twin Rings or Twin Helix in Controls. Double-tap Space to cross between the mazes. Hold Shift for a Jet jump, or hold Shift and double-tap Space for a Jet crossing. Press F to toggle the HUD.
+打开 `http://localhost:3000/13-labyrinth/`。
 
-## Jet crossing · Auto Style
+## 许可和署名
 
-First-person gameplay in Twin Rings. Hold Shift and double-tap Space to jet from the outer ring to the inner ring. Auto Style switches from Natural to Tron at the gravity midpoint as the camera rolls over, then the player lands on the opposite maze.
-
-![First-person Jet crossing with the Natural-to-Tron switch](demo/jet-crossing.gif)
-
-| Approaching the midpoint | After gravity reverses |
-| --- | --- |
-| ![Natural during the Jet crossing](demo/jet-natural.jpg) | ![Tron during the Jet crossing](demo/jet-tron.jpg) |
-
-### Twin Helix
-
-![Twin Helix in Tron style](demo/helix.png)
-
-## License and credits
-
-The base source is copyright © 2026 Adam Chernick and is provided under the [MIT License](LICENSE). Keep the original license and copyright notice when distributing the patch or resulting source. The upstream [credits](https://github.com/acher249/codevember-2026/blob/3607d4d82bc9835a6d5fd9616033255b2b324c56/CREDITS.md) identify separately credited assets and techniques. This repository distributes the source delta, gameplay screenshots, and a silent GIF. The patch carries no original model files, embedded Meshy leaf geometry, audio, or compiled site. Any separate distribution of upstream assets requires its own license review.
+原始代码 © 2026 Adam Chernick，采用 [MIT 许可](LICENSE)。分发补丁或应用后的源码时，请保留原版权和许可全文。[上游署名](https://github.com/acher249/codevember-2026/blob/3607d4d82bc9835a6d5fd9616033255b2b324c56/CREDITS.md) 记录了另行署名的素材和技术。本仓库包含源码补丁、实机截图与静音 GIF。单独分发原作素材前，请核对对应素材的许可。
